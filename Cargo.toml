@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/tidyard-core", "crates/tidyard-cli"]
+# app/src-tauri joins the workspace when the Tauri shell is scaffolded (Spike 6).
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Muhammad Zubair"]
+repository = "https://github.com/mzubairsiraj/tidyard"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"

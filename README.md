@@ -1,2 +1,70 @@
-# tidyard
-Tidy your dev yard — safe storage management for agentic coding: Docker, local CI, worktrees and caches, reclaimed only with proof.
+# Tidyard
+
+**Tidy your dev yard.**
+
+Safe storage management for agentic coding: Docker images and build cache,
+local CI (`act`) artifacts, agent worktrees, `node_modules`, Rust `target/`
+dirs and package caches fill developer disks — Tidyard accounts for all of
+it per category/project/agent and (in later versions) reclaims only what it
+can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
+
+> **Status: Spike 1 (scan engine).** The scanner and CLI work and are
+> read-only — Tidyard deletes nothing. Classification, dry-run plans,
+> quarantine/reclaim and the GUI are later milestones. See
+> [`docs/spike-1-scan-results.md`](docs/spike-1-scan-results.md).
+
+## Architecture
+
+One Rust core, two thin faces — no safety logic in the frontend, ever.
+
+```
+crates/
+  tidyard-core/   # engine library: parallel scan, accounting, categories
+  tidyard-cli/    # clap binary: `tidyard`
+app/              # Tauri 2 GUI shell + React/TypeScript frontend (skeleton)
+docs/             # spike results and design notes
+```
+
+Stack: Rust core + Tauri 2 (React + TypeScript in the OS webview) + clap CLI.
+Windows-first, cross-platform architecture. Apache-2.0, permissive
+dependencies only (license gate: `deny.toml` for cargo-deny in CI).
+
+## Build & run
+
+Requires a stable Rust toolchain (https://rustup.rs).
+
+```sh
+cargo build --release -p tidyard-cli
+./target/release/tidyard scan ~/projects          # human-readable report
+./target/release/tidyard scan ~/projects --json   # machine-readable
+./target/release/tidyard scan . --top 10          # top 10 dirs/files
+cargo test --workspace                            # tests
+cargo clippy --workspace --all-targets            # lints
+```
+
+## What the scanner reports
+
+- Totals: files, dirs, symlinks, errors, apparent vs. allocated bytes.
+  Allocated = on-disk blocks (Unix), hardlinked files counted once;
+  symlinks are never followed. Windows allocated size currently falls back
+  to apparent size (TODO: `GetCompressedFileSizeW`).
+- Per-category totals for known heavy dirs: `node_modules`, Rust `target`,
+  `.git`, Python venvs/caches, `.next`, `dist`/`build`, agent state folders
+  (`.claude`, `.codex`, `.cursor`, …), `act` cache, package caches.
+  Categories are labels only — never a deletion verdict.
+- Largest directories (subtree totals) and largest files.
+- Permission errors are counted, never fatal. Scanning never modifies
+  anything.
+
+## Roadmap
+
+1. ✅ Spike 1 — scan engine (this)
+2. Spike 2 — Docker read adapter (bollard; socket + Windows named pipe)
+3. Spike 3 — Git safety classification (merged/pushed/dirty/ignored proof)
+4. Spike 4 — quarantine + restore proof
+5. v0.1 — core + CLI `scan`/`report`/`plan` (dry-run), then the GUI
+6. v0.2 — safe reclaim, byte budgets/policies, scheduling
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

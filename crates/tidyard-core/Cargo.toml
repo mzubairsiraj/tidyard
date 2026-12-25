@@ -1,0 +1,16 @@
+[package]
+name = "tidyard-core"
+description = "Tidyard core engine: scan and account for dev-machine storage (read-only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ignore = "0.4"          # Unlicense OR MIT — parallel walker (same engine as ripgrep)
+serde = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"          # MIT OR Apache-2.0
+serde_json = "1"        # MIT OR Apache-2.0

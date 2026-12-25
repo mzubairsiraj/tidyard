@@ -1,0 +1,363 @@
+//! Parallel read-only scanner (Spike 1).
+//!
+//! Accounting rules:
+//! - Apparent bytes = sum of file lengths (each hardlink counted).
+//! - Allocated bytes = on-disk blocks (Unix `blocks * 512`), hardlinked
+//!   files counted once via `(device, inode)` dedup, plus directory blocks
+//!   so totals are comparable to `du`. Symlink targets are never followed
+//!   and symlink entries themselves contribute no bytes.
+//! - Permission/read errors are counted in `totals.errors`, never fatal.
+
+use crate::category::Category;
+use crate::report::{CategoryTotal, DirTotal, FileTotal, ScanReport, Totals};
+use ignore::{DirEntry, Error as WalkError, WalkBuilder, WalkState};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs::Metadata;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    /// How many top dirs/files to report.
+    pub top_n: usize,
+    /// Walker threads; 0 = choose automatically.
+    pub threads: usize,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        ScanOptions {
+            top_n: 20,
+            threads: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ScanError {
+    NotADirectory(PathBuf),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScanError::NotADirectory(p) => write!(f, "not a directory: {}", p.display()),
+            ScanError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+/// Allocated bytes for a file/dir.
+///
+/// Unix: `blocks * 512` — honest for sparse files.
+/// Windows: apparent size for now.
+/// TODO(windows): use `GetCompressedFileSizeW` for allocated size
+/// (handles compression/sparse files) via the `windows` crate, and file-id
+/// based hardlink dedup via `GetFileInformationByHandle`.
+#[cfg(unix)]
+fn allocated_size(md: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.blocks() * 512
+}
+
+#[cfg(not(unix))]
+fn allocated_size(md: &Metadata) -> u64 {
+    md.len()
+}
+
+/// `(device, inode, link count)` for hardlink dedup; `None` off Unix.
+#[cfg(unix)]
+fn hardlink_key(md: &Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    if md.nlink() > 1 {
+        Some((md.dev(), md.ino()))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn hardlink_key(_md: &Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+#[derive(Default, Clone, Copy)]
+struct Agg {
+    files: u64,
+    apparent: u64,
+    allocated: u64,
+}
+
+impl Agg {
+    fn add(&mut self, other: Agg) {
+        self.files += other.files;
+        self.apparent += other.apparent;
+        self.allocated += other.allocated;
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    totals: Totals,
+    categories: HashMap<Category, Agg>,
+    /// Direct (non-recursive) aggregates per directory; rolled up later.
+    dirs: HashMap<PathBuf, Agg>,
+    top_files: Vec<FileTotal>,
+}
+
+struct Visitor {
+    root: PathBuf,
+    top_n: usize,
+    shared: Arc<Mutex<Shared>>,
+    seen_hardlinks: Arc<Mutex<HashSet<(u64, u64)>>>,
+    // Per-thread aggregates, merged into `shared` on drop.
+    totals: Totals,
+    categories: HashMap<Category, Agg>,
+    dirs: HashMap<PathBuf, Agg>,
+    top_files: Vec<FileTotal>,
+}
+
+impl Visitor {
+    fn record_error(&mut self) {
+        self.totals.errors += 1;
+    }
+
+    fn visit_entry(&mut self, entry: &DirEntry) {
+        let path = entry.path();
+        let Some(file_type) = entry.file_type() else {
+            // The root itself has no file type in some walker versions.
+            if path != self.root {
+                self.record_error();
+            }
+            return;
+        };
+
+        if file_type.is_symlink() {
+            self.totals.symlinks += 1;
+            return;
+        }
+
+        let md = match entry.metadata() {
+            Ok(md) => md,
+            Err(_) => {
+                self.record_error();
+                return;
+            }
+        };
+
+        if file_type.is_dir() {
+            self.totals.dirs += 1;
+            let allocated = allocated_size(&md);
+            self.totals.allocated_bytes += allocated;
+            // Ensure every directory exists in the map so subtree rollup
+            // has parents to accumulate into.
+            let agg = self.dirs.entry(path.to_path_buf()).or_default();
+            agg.allocated += allocated;
+            let cat = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(Category::from_dir_name)
+                .unwrap_or_else(|| Category::for_path(&self.root, path));
+            self.categories.entry(cat).or_default().allocated += allocated;
+            return;
+        }
+
+        if !file_type.is_file() {
+            return; // sockets, fifos, devices: no storage accounting
+        }
+
+        let apparent = md.len();
+        let mut allocated = allocated_size(&md);
+        if let Some(key) = hardlink_key(&md) {
+            let mut seen = self.seen_hardlinks.lock().unwrap();
+            if !seen.insert(key) {
+                allocated = 0; // already counted via another link
+            }
+        }
+
+        self.totals.files += 1;
+        self.totals.apparent_bytes += apparent;
+        self.totals.allocated_bytes += allocated;
+
+        let cat = Category::for_path(&self.root, path);
+        let c = self.categories.entry(cat).or_default();
+        c.files += 1;
+        c.apparent += apparent;
+        c.allocated += allocated;
+
+        if let Some(parent) = path.parent() {
+            let d = self.dirs.entry(parent.to_path_buf()).or_default();
+            d.files += 1;
+            d.apparent += apparent;
+            d.allocated += allocated;
+        }
+
+        self.top_files.push(FileTotal {
+            path: path.to_path_buf(),
+            apparent_bytes: apparent,
+            allocated_bytes: allocated,
+        });
+        if self.top_files.len() > 8192 {
+            self.trim_top_files();
+        }
+    }
+
+    fn trim_top_files(&mut self) {
+        self.top_files
+            .sort_by_key(|f| std::cmp::Reverse(f.allocated_bytes));
+        self.top_files.truncate((self.top_n.max(1)) * 4);
+    }
+}
+
+impl ignore::ParallelVisitor for Visitor {
+    fn visit(&mut self, entry: Result<DirEntry, WalkError>) -> WalkState {
+        match entry {
+            Ok(entry) => self.visit_entry(&entry),
+            Err(_) => self.record_error(),
+        }
+        WalkState::Continue
+    }
+}
+
+impl Drop for Visitor {
+    fn drop(&mut self) {
+        self.trim_top_files();
+        let mut shared = self.shared.lock().unwrap();
+        shared.totals.files += self.totals.files;
+        shared.totals.dirs += self.totals.dirs;
+        shared.totals.symlinks += self.totals.symlinks;
+        shared.totals.apparent_bytes += self.totals.apparent_bytes;
+        shared.totals.allocated_bytes += self.totals.allocated_bytes;
+        shared.totals.errors += self.totals.errors;
+        for (cat, agg) in self.categories.drain() {
+            shared.categories.entry(cat).or_default().add(agg);
+        }
+        for (dir, agg) in self.dirs.drain() {
+            shared.dirs.entry(dir).or_default().add(agg);
+        }
+        shared.top_files.append(&mut self.top_files);
+    }
+}
+
+struct VisitorBuilder {
+    root: PathBuf,
+    top_n: usize,
+    shared: Arc<Mutex<Shared>>,
+    seen_hardlinks: Arc<Mutex<HashSet<(u64, u64)>>>,
+}
+
+impl<'s> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder {
+    fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
+        Box::new(Visitor {
+            root: self.root.clone(),
+            top_n: self.top_n,
+            shared: Arc::clone(&self.shared),
+            seen_hardlinks: Arc::clone(&self.seen_hardlinks),
+            totals: Totals::default(),
+            categories: HashMap::new(),
+            dirs: HashMap::new(),
+            top_files: Vec::new(),
+        })
+    }
+}
+
+/// Scan `root` read-only and build a report. Never modifies anything.
+pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError> {
+    let started = Instant::now();
+    let root = root.canonicalize().map_err(ScanError::Io)?;
+    if !root.is_dir() {
+        return Err(ScanError::NotADirectory(root));
+    }
+
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let mut builder = VisitorBuilder {
+        root: root.clone(),
+        top_n: options.top_n,
+        shared: Arc::clone(&shared),
+        seen_hardlinks: Arc::new(Mutex::new(HashSet::new())),
+    };
+
+    WalkBuilder::new(&root)
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .follow_links(false)
+        .threads(options.threads)
+        .build_parallel()
+        .visit(&mut builder);
+
+    let mut shared = Arc::try_unwrap(shared)
+        .map(|m| m.into_inner().unwrap())
+        .unwrap_or_else(|arc| {
+            let mut guard = arc.lock().unwrap();
+            std::mem::take(&mut *guard)
+        });
+
+    // Roll direct dir aggregates up into subtree totals, deepest first.
+    let mut dir_paths: Vec<PathBuf> = shared.dirs.keys().cloned().collect();
+    dir_paths.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in &dir_paths {
+        if *dir == root {
+            continue;
+        }
+        if let Some(parent) = dir.parent() {
+            if let Some(agg) = shared.dirs.get(dir).copied() {
+                shared
+                    .dirs
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .add(agg);
+            }
+        }
+    }
+
+    let mut top_dirs: Vec<DirTotal> = shared
+        .dirs
+        .iter()
+        .filter(|(path, _)| **path != root)
+        .map(|(path, agg)| DirTotal {
+            path: path.clone(),
+            files: agg.files,
+            apparent_bytes: agg.apparent,
+            allocated_bytes: agg.allocated,
+        })
+        .collect();
+    top_dirs.sort_by_key(|d| std::cmp::Reverse(d.allocated_bytes));
+    top_dirs.truncate(options.top_n);
+
+    shared
+        .top_files
+        .sort_by_key(|f| std::cmp::Reverse(f.allocated_bytes));
+    shared.top_files.truncate(options.top_n);
+
+    let mut categories: Vec<CategoryTotal> = shared
+        .categories
+        .into_iter()
+        .filter(|(_, agg)| agg.files > 0 || agg.allocated > 0)
+        .map(|(category, agg)| CategoryTotal {
+            category,
+            label: category.label().to_string(),
+            files: agg.files,
+            apparent_bytes: agg.apparent,
+            allocated_bytes: agg.allocated,
+        })
+        .collect();
+    categories.sort_by_key(|c| std::cmp::Reverse(c.allocated_bytes));
+
+    Ok(ScanReport {
+        root,
+        totals: shared.totals,
+        categories,
+        top_dirs,
+        top_files: shared.top_files,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
