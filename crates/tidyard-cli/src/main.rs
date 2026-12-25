@@ -5,8 +5,9 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tidyard_core::{
-    config_path, config_to_toml, discover, docker_report, home_dir, humanize, items_from_scan,
-    load_config, scan, worktrees_report, DiscoveryOptions, DiscoveryReport, DockerReport, OsKind,
+    apply_process_check, build_plan, classify_items, config_path, config_to_toml, discover,
+    docker_report, home_dir, humanize, items_from_scan, load_config, scan, worktrees_report,
+    ClassifyContext, DiscoveryOptions, DiscoveryReport, DockerReport, Item, OsKind, Plan,
     ScanOptions, WorktreesReport,
 };
 
@@ -51,6 +52,27 @@ enum Command {
         /// Walker threads (0 = automatic)
         #[arg(long, default_value_t = 0)]
         threads: usize,
+    },
+    /// Dry-run reclaim plan (read-only): classified items, ordered
+    /// actions that WOULD run in v0.2, estimated bytes. Deletes nothing.
+    Plan {
+        /// Roots to discover (override config roots; omit to use config)
+        roots: Vec<PathBuf>,
+        /// Discover configured roots + known locations + Docker (default)
+        #[arg(long)]
+        discover: bool,
+        /// Config file (default: OS config dir; see `tidyard config path`)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Skip Docker during discovery
+        #[arg(long)]
+        no_docker: bool,
+        /// Emit the plan as JSON
+        #[arg(long)]
+        json: bool,
+        /// How many actions to list in human output
+        #[arg(long, default_value_t = 50)]
+        top: usize,
     },
     /// Show effective config or its file path
     Config {
@@ -169,6 +191,15 @@ fn main() -> ExitCode {
             };
             match scan(&path, &options) {
                 Ok(report) => {
+                    let project = report
+                        .root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string);
+                    let mut items = items_from_scan(&report, project.as_deref());
+                    apply_process_check(&mut items);
+                    let min_age_days = loaded.as_ref().map(|(c, _)| c.min_age_days).unwrap_or(30);
+                    classify_items(&mut items, &ClassifyContext::now(min_age_days));
                     if json {
                         // Spike-1 report shape + unified items.
                         let mut value = match serde_json::to_value(&report) {
@@ -178,20 +209,14 @@ fn main() -> ExitCode {
                                 return ExitCode::FAILURE;
                             }
                         };
-                        let project = report
-                            .root
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_string);
                         value["items"] =
-                            serde_json::to_value(items_from_scan(&report, project.as_deref()))
-                                .unwrap_or(serde_json::Value::Null);
+                            serde_json::to_value(&items).unwrap_or(serde_json::Value::Null);
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&value).unwrap_or_default()
                         );
                     } else {
-                        print_human(&report);
+                        print_human(&report, &items);
                     }
                     ExitCode::SUCCESS
                 }
@@ -200,6 +225,56 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Command::Plan {
+            roots,
+            discover: _discover,
+            config: config_file,
+            no_docker,
+            json,
+            top,
+        } => {
+            let (mut config, _path) = match load_config(config_file.as_deref()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !roots.is_empty() {
+                config.roots = roots;
+            }
+            let Some(home) = home_dir() else {
+                eprintln!("error: could not determine home directory (HOME/USERPROFILE unset)");
+                return ExitCode::FAILURE;
+            };
+            let report = discover(&DiscoveryOptions {
+                home,
+                os: OsKind::current(),
+                config,
+                include_docker: !no_docker,
+                docker_top_n: 50,
+            });
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let plan = build_plan(&report.items, now_unix);
+            if json {
+                let value = serde_json::json!({
+                    "plan": plan,
+                    "roots_scanned": report.roots_scanned,
+                    "errors": report.errors,
+                    "notes": report.notes,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_default()
+                );
+            } else {
+                print_plan(&plan, &report, top);
+            }
+            ExitCode::SUCCESS
         }
         Command::Config { action } => match action {
             ConfigAction::Path => match config_path() {
@@ -283,7 +358,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_human(report: &tidyard_core::ScanReport) {
+fn print_human(report: &tidyard_core::ScanReport, items: &[Item]) {
     let t = &report.totals;
     println!("Tidyard scan — {}", report.root.display());
     println!(
@@ -299,11 +374,17 @@ fn print_human(report: &tidyard_core::ScanReport) {
     if !report.categories.is_empty() {
         println!("\nBy category (allocated):");
         for c in &report.categories {
+            let verdict = items
+                .iter()
+                .find(|i| i.category == c.category)
+                .map(|i| i.verdict.label())
+                .unwrap_or("NEEDS-DECISION");
             println!(
-                "  {:>10}  {:>10} apparent  {:>8} files  {}",
+                "  {:>10}  {:>10} apparent  {:>8} files  [{:<14}] {}",
                 humanize(c.allocated_bytes),
                 humanize(c.apparent_bytes),
                 c.files,
+                verdict,
                 c.label
             );
         }
@@ -570,5 +651,69 @@ fn print_discovery(report: &DiscoveryReport, top: usize) {
     for error in &report.errors {
         println!("  error: {error}");
     }
-    println!("  Verdicts: worktree/Docker items classified; filesystem categories await Phase 3.");
+    println!("  Verdicts classified per docs/safety-model.md; run `tidyard plan` for the dry-run reclaim plan.");
+}
+
+fn print_plan(plan: &Plan, report: &DiscoveryReport, top: usize) {
+    println!("Tidyard plan — DRY RUN, nothing deleted");
+    println!(
+        "  {} actions · estimated reclaim {} (estimate) · {} items covered by ancestor actions",
+        plan.totals.actions,
+        humanize(plan.totals.est_bytes),
+        plan.totals.covered_items
+    );
+    for total in &plan.totals.by_verdict {
+        println!(
+            "  [{:<14}] {} items · {} allocated · {} planned",
+            total.verdict.label(),
+            total.items,
+            humanize(total.allocated_bytes),
+            humanize(total.est_bytes)
+        );
+    }
+    if !plan.totals.by_category.is_empty() {
+        println!("\nPlanned by category (estimated):");
+        for c in &plan.totals.by_category {
+            println!(
+                "  {:>10}  {:>4} actions  {}",
+                humanize(c.est_bytes),
+                c.actions,
+                c.label
+            );
+        }
+    }
+    if !plan.actions.is_empty() {
+        println!("\nActions that WOULD run in v0.2 (safest/largest first):");
+        for action in plan.actions.iter().take(top) {
+            println!(
+                "  {:>3}. {:>10}  [{:<14}] {} — {}",
+                action.order,
+                humanize(action.est_bytes),
+                action.verdict.label(),
+                action.category_label,
+                action.path_or_ref
+            );
+            for reason in &action.reasons {
+                println!("       - {reason}");
+            }
+            println!("       would run: {}", action.command);
+        }
+        if plan.actions.len() > top {
+            println!(
+                "  … {} more actions (raise --top or use --json)",
+                plan.actions.len() - top
+            );
+        }
+    } else {
+        println!("\nNo REMOVE items: nothing is proven safe to reclaim yet.");
+    }
+    for note in &report.notes {
+        println!("  note: {note}");
+    }
+    for error in &report.errors {
+        println!("  error: {error}");
+    }
+    for caveat in &plan.caveats {
+        println!("  note: {caveat}");
+    }
 }

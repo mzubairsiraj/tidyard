@@ -18,6 +18,7 @@
 //! inside a scanned root is never counted twice.
 
 use crate::category::Category;
+use crate::classifier::{classify_items, ClassifyContext};
 use crate::config::{Config, OsKind};
 use crate::docker::docker_report;
 use crate::git::worktrees_report;
@@ -30,7 +31,7 @@ use crate::scan::{scan, ScanOptions};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryOptions {
@@ -325,31 +326,6 @@ fn dir_mtime_unix(path: &Path) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Age evidence vs the configured minimum age (Phase 3 classifier input).
-fn add_age_evidence(item: &mut Item, min_age_days: u64) {
-    if let Some(used) = item.last_used_at_unix {
-        let age_days = (now_unix() - used).max(0) / 86_400;
-        if (age_days as u64) < min_age_days {
-            item.evidence.push(Evidence::fail(
-                "age",
-                format!("last used {age_days}d ago (< min_age_days {min_age_days})"),
-            ));
-        } else {
-            item.evidence.push(Evidence::pass(
-                "age",
-                format!("last used {age_days}d ago (>= min_age_days {min_age_days})"),
-            ));
-        }
-    }
-}
-
 fn agent_hint_for_dir(name: &str) -> Option<&'static str> {
     match name {
         ".claude" => Some("claude"),
@@ -486,7 +462,6 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                     "safety",
                     "not classified yet (category label only)",
                 ));
-                add_age_evidence(&mut item, config.min_age_days);
                 items.push(item);
             }
 
@@ -625,7 +600,6 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                     "safety",
                     "not classified yet (known location only)",
                 ));
-                add_age_evidence(&mut item, config.min_age_days);
                 items.push(item);
             }
             Err(e) => errors.push(format!("scan {}: {e}", canonical.display())),
@@ -646,8 +620,9 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
         }
     }
 
-    // ---- process check + totals ----------------------------------------
+    // ---- process check, classification, totals --------------------------
     apply_process_check(&mut items);
+    classify_items(&mut items, &ClassifyContext::now(config.min_age_days));
     items.sort_by_key(|i| std::cmp::Reverse(i.allocated_bytes));
 
     let totals = DiscoveryTotals {

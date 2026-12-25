@@ -1,12 +1,14 @@
 //! Tidyard core engine.
 //!
-//! Phase 2 scope: a read-only, parallel directory scanner, Docker
+//! Phase 3 scope: a read-only, parallel directory scanner, Docker
 //! read-only accounting (see `docker`), Git worktree safety
 //! classification (see `git`), unified into one item model (see `item`)
 //! with discovery of known locations and TOML config (see `discovery`,
 //! `config`), accounting for
 //! storage by category, with apparent vs. allocated bytes and hardlink dedup.
-//! No deletion anywhere — classification, planning and reclaim come later
+//! No deletion anywhere — classification (see `classifier`) and the dry-run
+//! reclaim plan (see `plan`) are labels and documentation only; reclaim
+//! comes later
 //! (see `docs/` and the MVP architecture document).
 //!
 //! Design notes:
@@ -23,16 +25,19 @@
 //!   size; see the TODO in `allocated_size`.
 
 pub mod category;
+pub mod classifier;
 pub mod config;
 pub mod discovery;
 pub mod docker;
 pub mod git;
 pub mod item;
+pub mod plan;
 pub mod process;
 pub mod report;
 pub mod scan;
 
 pub use category::Category;
+pub use classifier::{classify_items, ClassifyContext};
 pub use config::{
     config_path, config_to_toml, home_dir, load_config, parse_config, CategoryToggles, Config,
     ConfigError, OsKind,
@@ -44,6 +49,8 @@ pub use item::{
     category_totals, items_from_docker, items_from_scan, items_from_worktrees, Evidence, Item,
     Verdict,
 };
+pub use plan::{build_plan, Plan, PlanAction};
+pub use process::apply_process_check;
 pub use report::{CategoryTotal, DirTotal, FileTotal, ScanReport, Totals};
 pub use scan::{scan, ScanError, ScanOptions};
 
