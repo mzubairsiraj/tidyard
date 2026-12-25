@@ -1,6 +1,8 @@
 //! Tidyard core engine.
 //!
-//! Spike 1 scope: a read-only, parallel directory scanner that accounts for
+//! Spike 1–3 scope: a read-only, parallel directory scanner, Docker
+//! read-only accounting (see `docker`), and Git worktree safety
+//! classification (see `git`), accounting for
 //! storage by category, with apparent vs. allocated bytes and hardlink dedup.
 //! No deletion anywhere — classification, planning and reclaim come later
 //! (see `docs/` and the MVP architecture document).
@@ -19,10 +21,16 @@
 //!   size; see the TODO in `allocated_size`.
 
 pub mod category;
+pub mod docker;
+pub mod git;
 pub mod report;
 pub mod scan;
 
 pub use category::Category;
+pub use docker::{
+    docker_report, docker_report_at, DockerEndpoint, DockerError, DockerReport, Verdict,
+};
+pub use git::{worktrees_report, GitError, WorktreeInfo, WorktreesReport};
 pub use report::{CategoryTotal, DirTotal, FileTotal, ScanReport, Totals};
 pub use scan::{scan, ScanError, ScanOptions};
 
