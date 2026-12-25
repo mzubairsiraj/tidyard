@@ -8,13 +8,14 @@ dirs and package caches fill developer disks — Tidyard accounts for all of
 it per category/project/agent and (in later versions) reclaims only what it
 can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 
-> **Status: Spike 3 (scan + Docker accounting + Git worktree safety
-> classification).** The scanner, `tidyard docker`, `tidyard worktrees`
-> and CLI work and are read-only — Tidyard deletes nothing. Dry-run
-> plans, quarantine/reclaim and the GUI are later milestones. See
-> [`docs/spike-1-scan-results.md`](docs/spike-1-scan-results.md),
-> [`docs/spike-2-docker-results.md`](docs/spike-2-docker-results.md) and
-> [`docs/spike-3-worktree-results.md`](docs/spike-3-worktree-results.md).
+> **Status: Phase 2 (unified item model + discovery + config).** Scan,
+> Docker accounting and Git worktree classification feed one item list:
+> `tidyard scan --discover` accounts for configured roots, known
+> agent/cache locations and Docker together. Everything is read-only —
+> Tidyard deletes nothing. Classifier/planner (Phase 3), history, GUI
+> and reclaim are later milestones. See
+> [`docs/implementation-plan.md`](docs/implementation-plan.md) and
+> [`docs/phase-2-results.md`](docs/phase-2-results.md).
 
 ## Architecture
 
@@ -45,6 +46,9 @@ cargo build --release -p tidyard-cli
 ./target/release/tidyard docker --json            # …as JSON (honours DOCKER_HOST)
 ./target/release/tidyard worktrees ~/projects/repo # worktree safety verdicts
 ./target/release/tidyard worktrees . --json       # …as JSON (never fetches)
+./target/release/tidyard scan --discover          # roots + known locations + Docker, one item list
+./target/release/tidyard config show              # effective config (TOML)
+./target/release/tidyard config path              # config file location
 cargo test --workspace                            # tests
 cargo clippy --workspace --all-targets            # lints
 ```
@@ -68,9 +72,9 @@ cargo clippy --workspace --all-targets            # lints
 1. ✅ Spike 1 — scan engine
 2. ✅ Spike 2 — Docker read adapter (raw Engine API; socket + Windows named pipe — Windows run still to validate)
 3. ✅ Spike 3 — Git safety classification (merged/pushed/dirty/ignored proof; REMOVE only when all proven)
-4. Spike 4 — quarantine + restore proof
-5. v0.1 — core + CLI `scan`/`report`/`plan` (dry-run), then the GUI
-6. v0.2 — safe reclaim, byte budgets/policies, scheduling
+4. ✅ Phase 2 — unified item model, discovery, config
+5. Phase 3 — classifier for all categories + dry-run plan; Phase 4 history; Phase 5 CLI hardening; Phase 6 GUI; Phase 7 Windows validation; Phase 8 CI + v0.1.0
+6. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
 
 ## License
 

@@ -5,7 +5,9 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tidyard_core::{
-    docker_report, humanize, scan, worktrees_report, DockerReport, ScanOptions, WorktreesReport,
+    config_path, config_to_toml, discover, docker_report, home_dir, humanize, items_from_scan,
+    load_config, scan, worktrees_report, DiscoveryOptions, DiscoveryReport, DockerReport, OsKind,
+    ScanOptions, WorktreesReport,
 };
 
 #[derive(Parser)]
@@ -24,20 +26,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Scan a directory (read-only) and report where the space went
+    /// Scan (read-only) and report where the space went.
+    /// With a path: scan that directory. With --discover (or no path and
+    /// roots configured): unified discovery over configured roots, known
+    /// agent/cache locations and Docker, as one item list.
     Scan {
-        /// Directory to scan
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        /// Directory to scan (omit for discovery / current directory)
+        path: Option<PathBuf>,
+        /// Discover configured roots + known locations + Docker as items
+        #[arg(long)]
+        discover: bool,
+        /// Config file (default: OS config dir; see `tidyard config path`)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Skip Docker during discovery
+        #[arg(long)]
+        no_docker: bool,
         /// Emit the full report as JSON
         #[arg(long)]
         json: bool,
-        /// How many top directories/files to list
+        /// How many top directories/files/items to list
         #[arg(long, default_value_t = 20)]
         top: usize,
         /// Walker threads (0 = automatic)
         #[arg(long, default_value_t = 0)]
         threads: usize,
+    },
+    /// Show effective config or its file path
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Report Docker disk usage (read-only): images, containers,
     /// volumes and build cache, with reclaimable estimates and
@@ -63,29 +81,115 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print the effective config as TOML (defaults filled in)
+    Show {
+        /// Config file (default: OS config dir)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit as JSON instead of TOML
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the config file path
+    Path,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Scan {
             path,
+            discover: discover_flag,
+            config: config_file,
+            no_docker,
             json,
             top,
             threads,
         } => {
+            // Discovery when asked, or when no path and roots are configured.
+            let want_discovery = discover_flag || path.is_none();
+            let loaded = if want_discovery || config_file.is_some() {
+                match load_config(config_file.as_deref()) {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            let do_discovery = discover_flag
+                || (path.is_none()
+                    && loaded
+                        .as_ref()
+                        .map(|(c, _)| !c.roots.is_empty())
+                        .unwrap_or(false));
+            if do_discovery {
+                if path.is_some() {
+                    eprintln!("error: --discover uses configured roots; do not pass a path");
+                    return ExitCode::FAILURE;
+                }
+                let (config, _path) = loaded.unwrap();
+                let Some(home) = home_dir() else {
+                    eprintln!("error: could not determine home directory (HOME/USERPROFILE unset)");
+                    return ExitCode::FAILURE;
+                };
+                let report = discover(&DiscoveryOptions {
+                    home,
+                    os: OsKind::current(),
+                    config,
+                    include_docker: !no_docker,
+                    docker_top_n: top,
+                });
+                if json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(text) => println!("{text}"),
+                        Err(e) => {
+                            eprintln!("error: could not serialize report: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else {
+                    print_discovery(&report, top);
+                }
+                return ExitCode::SUCCESS;
+            }
+            let path = path.unwrap_or_else(|| PathBuf::from("."));
+            let stay_on_device = loaded
+                .as_ref()
+                .map(|(c, _)| c.stay_on_device)
+                .unwrap_or(false);
             let options = ScanOptions {
                 top_n: top,
                 threads,
+                stay_on_device,
             };
             match scan(&path, &options) {
                 Ok(report) => {
                     if json {
-                        match serde_json::to_string_pretty(&report) {
-                            Ok(text) => println!("{text}"),
+                        // Spike-1 report shape + unified items.
+                        let mut value = match serde_json::to_value(&report) {
+                            Ok(v) => v,
                             Err(e) => {
                                 eprintln!("error: could not serialize report: {e}");
                                 return ExitCode::FAILURE;
                             }
-                        }
+                        };
+                        let project = report
+                            .root
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string);
+                        value["items"] =
+                            serde_json::to_value(items_from_scan(&report, project.as_deref()))
+                                .unwrap_or(serde_json::Value::Null);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&value).unwrap_or_default()
+                        );
                     } else {
                         print_human(&report);
                     }
@@ -97,6 +201,45 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Config { action } => match action {
+            ConfigAction::Path => match config_path() {
+                Ok(p) => {
+                    println!("{}", p.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            ConfigAction::Show { config, json } => match load_config(config.as_deref()) {
+                Ok((cfg, path)) => {
+                    if json {
+                        match serde_json::to_string_pretty(&cfg) {
+                            Ok(text) => println!("{text}"),
+                            Err(e) => {
+                                eprintln!("error: could not serialize config: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("# effective config (file: {})", path.display());
+                        match config_to_toml(&cfg) {
+                            Ok(text) => print!("{text}"),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
         Command::Worktrees { path, json } => match worktrees_report(&path) {
             Ok(report) => {
                 if json {
@@ -370,4 +513,62 @@ fn print_worktrees(report: &WorktreesReport) {
     for caveat in &report.caveats {
         println!("  note: {caveat}");
     }
+}
+
+fn print_discovery(report: &DiscoveryReport, top: usize) {
+    let t = &report.totals;
+    println!(
+        "Tidyard discovery — {} items · {} ms · read-only",
+        t.items, report.elapsed_ms
+    );
+    println!(
+        "  apparent {} · allocated {} · reclaimable estimate {} (REMOVE items only)",
+        humanize(t.apparent_bytes),
+        humanize(t.allocated_bytes),
+        humanize(t.reclaimable_bytes)
+    );
+    if !report.category_totals.is_empty() {
+        println!("\nBy category (allocated):");
+        for c in &report.category_totals {
+            println!(
+                "  {:>10}  {:>10} apparent  {:>4} items  {}",
+                humanize(c.allocated_bytes),
+                humanize(c.apparent_bytes),
+                c.items,
+                c.label
+            );
+        }
+    }
+    let shown: Vec<_> = report.items.iter().take(top).collect();
+    if !shown.is_empty() {
+        println!("\nLargest items:");
+        for i in shown {
+            let owner = match (&i.project, &i.agent) {
+                (Some(p), _) => format!(" [{p}]"),
+                (None, Some(a)) => format!(" [{a}]"),
+                _ => String::new(),
+            };
+            println!(
+                "  {:>10}  [{:<14}] {}{} — {}",
+                humanize(i.allocated_bytes),
+                i.verdict.label(),
+                i.category_label,
+                owner,
+                i.path_or_ref
+            );
+        }
+        if report.items.len() > top {
+            println!(
+                "  … {} more items (raise --top or use --json)",
+                report.items.len() - top
+            );
+        }
+    }
+    for note in &report.notes {
+        println!("  note: {note}");
+    }
+    for error in &report.errors {
+        println!("  error: {error}");
+    }
+    println!("  Verdicts: worktree/Docker items classified; filesystem categories await Phase 3.");
 }

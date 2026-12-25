@@ -22,6 +22,11 @@ pub enum Category {
     AgentState,
     LocalCiCache,
     PackageCache,
+    Worktree,
+    DockerImage,
+    DockerContainer,
+    DockerVolume,
+    DockerBuildCache,
     Other,
 }
 
@@ -38,6 +43,11 @@ impl Category {
             Category::AgentState => "agent state",
             Category::LocalCiCache => "local CI (act) cache",
             Category::PackageCache => "package cache",
+            Category::Worktree => "git worktree",
+            Category::DockerImage => "docker image",
+            Category::DockerContainer => "docker container",
+            Category::DockerVolume => "docker volume",
+            Category::DockerBuildCache => "docker build cache",
             Category::Other => "other",
         }
     }

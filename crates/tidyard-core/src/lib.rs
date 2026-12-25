@@ -1,8 +1,10 @@
 //! Tidyard core engine.
 //!
-//! Spike 1–3 scope: a read-only, parallel directory scanner, Docker
-//! read-only accounting (see `docker`), and Git worktree safety
-//! classification (see `git`), accounting for
+//! Phase 2 scope: a read-only, parallel directory scanner, Docker
+//! read-only accounting (see `docker`), Git worktree safety
+//! classification (see `git`), unified into one item model (see `item`)
+//! with discovery of known locations and TOML config (see `discovery`,
+//! `config`), accounting for
 //! storage by category, with apparent vs. allocated bytes and hardlink dedup.
 //! No deletion anywhere — classification, planning and reclaim come later
 //! (see `docs/` and the MVP architecture document).
@@ -21,16 +23,27 @@
 //!   size; see the TODO in `allocated_size`.
 
 pub mod category;
+pub mod config;
+pub mod discovery;
 pub mod docker;
 pub mod git;
+pub mod item;
+pub mod process;
 pub mod report;
 pub mod scan;
 
 pub use category::Category;
-pub use docker::{
-    docker_report, docker_report_at, DockerEndpoint, DockerError, DockerReport, Verdict,
+pub use config::{
+    config_path, config_to_toml, home_dir, load_config, parse_config, CategoryToggles, Config,
+    ConfigError, OsKind,
 };
+pub use discovery::{discover, known_locations, DiscoveryOptions, DiscoveryReport};
+pub use docker::{docker_report, docker_report_at, DockerEndpoint, DockerError, DockerReport};
 pub use git::{worktrees_report, GitError, WorktreeInfo, WorktreesReport};
+pub use item::{
+    category_totals, items_from_docker, items_from_scan, items_from_worktrees, Evidence, Item,
+    Verdict,
+};
 pub use report::{CategoryTotal, DirTotal, FileTotal, ScanReport, Totals};
 pub use scan::{scan, ScanError, ScanOptions};
 

@@ -24,6 +24,9 @@ pub struct ScanOptions {
     pub top_n: usize,
     /// Walker threads; 0 = choose automatically.
     pub threads: usize,
+    /// Do not cross filesystem boundaries (Unix device check via the
+    /// walker; on Windows this is best-effort — see Phase 7 validation).
+    pub stay_on_device: bool,
 }
 
 impl Default for ScanOptions {
@@ -31,6 +34,7 @@ impl Default for ScanOptions {
         ScanOptions {
             top_n: 20,
             threads: 0,
+            stay_on_device: false,
         }
     }
 }
@@ -290,6 +294,7 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
         .git_exclude(false)
         .parents(false)
         .follow_links(false)
+        .same_file_system(options.stay_on_device)
         .threads(options.threads)
         .build_parallel()
         .visit(&mut builder);

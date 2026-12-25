@@ -27,29 +27,8 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-/// Safety label for a Docker item. Labels only — nothing here deletes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum Verdict {
-    /// Candidate for a future reclaim plan (proof still re-checked then).
-    #[serde(rename = "REMOVE")]
-    Remove,
-    /// A human must decide; unknown or policy-sensitive.
-    #[serde(rename = "NEEDS-DECISION")]
-    NeedsDecision,
-    /// In use / too risky to touch.
-    #[serde(rename = "KEEP-ACTIVE")]
-    KeepActive,
-}
-
-impl Verdict {
-    pub fn label(self) -> &'static str {
-        match self {
-            Verdict::Remove => "REMOVE",
-            Verdict::NeedsDecision => "NEEDS-DECISION",
-            Verdict::KeepActive => "KEEP-ACTIVE",
-        }
-    }
-}
+/// Safety label, shared by all adapters (defined in `item`).
+pub use crate::item::Verdict;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DaemonInfo {

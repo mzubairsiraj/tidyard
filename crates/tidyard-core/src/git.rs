@@ -28,7 +28,7 @@
 //!   check that failed. Unknown is never `REMOVE`.
 
 use crate::category::Category;
-use crate::docker::Verdict;
+use crate::item::Verdict;
 use crate::report::CategoryTotal;
 use crate::scan::{scan, ScanOptions};
 use serde::Serialize;
@@ -68,38 +68,8 @@ impl fmt::Display for GitError {
 
 impl std::error::Error for GitError {}
 
-/// One proof item behind a verdict.
-#[derive(Debug, Clone, Serialize)]
-pub struct Check {
-    pub name: String,
-    /// "pass" | "fail" | "unknown"
-    pub status: String,
-    pub detail: String,
-}
-
-impl Check {
-    fn pass(name: &str, detail: impl Into<String>) -> Check {
-        Check {
-            name: name.into(),
-            status: "pass".into(),
-            detail: detail.into(),
-        }
-    }
-    fn fail(name: &str, detail: impl Into<String>) -> Check {
-        Check {
-            name: name.into(),
-            status: "fail".into(),
-            detail: detail.into(),
-        }
-    }
-    fn unknown(name: &str, detail: impl Into<String>) -> Check {
-        Check {
-            name: name.into(),
-            status: "unknown".into(),
-            detail: detail.into(),
-        }
-    }
-}
+/// One proof item behind a verdict (shared `Evidence` type).
+pub type Check = crate::item::Evidence;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DirtyState {
@@ -840,6 +810,7 @@ fn inspect_worktree(
             &ScanOptions {
                 top_n: 5,
                 threads: 0,
+                stay_on_device: false,
             },
         )
         .ok()
