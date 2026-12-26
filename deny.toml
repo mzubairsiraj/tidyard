@@ -23,9 +23,8 @@ multiple-versions = "warn"
 wildcards = "deny"
 
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
-yanked = "deny"
+unmaintained = "all"  # scope enum in cargo-deny >=0.16; warns on any unmaintained crate
+yanked = "deny"  # vulnerabilities are always denied in cargo-deny >=0.16
 
 [sources]
 unknown-registry = "deny"

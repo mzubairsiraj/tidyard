@@ -8,7 +8,7 @@ dirs and package caches fill developer disks — Tidyard accounts for all of
 it per category/project/agent and (in later versions) reclaims only what it
 can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 
-> **Status: Phase 7 preparation (Windows validation checkpoint).** Scan, Docker accounting and
+> **Status: v0.1.0 release candidate — Windows validation pending.** Scan, Docker accounting and
 > Git worktree classification feed one item list; every item is
 > classified REMOVE / NEEDS-DECISION / KEEP-ACTIVE with reasons and
 > evidence, `tidyard plan` shows the ordered dry-run reclaim plan, and
@@ -19,8 +19,12 @@ can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 > test-proven. Windows code paths (allocated size, hardlink dedup,
 > Docker named pipe + contexts, GUI free-space) are implemented and
 > cross-compiled but have never run on Windows — validation on a real
-> Windows machine is the current checkpoint, steps in
-> [`docs/windows-validation.md`](docs/windows-validation.md).
+> Windows machine is still pending, steps in
+> [`docs/windows-validation.md`](docs/windows-validation.md). Phase 8
+> (local CI, license gate, release preparation) is done; publishing
+> waits for that validation plus the maintainer's explicit go — see
+> [`docs/release-checklist.md`](docs/release-checklist.md). No release
+> is published yet; build from source below.
 > Everything is read-only re your data — Tidyard deletes nothing. See
 > [`docs/implementation-plan.md`](docs/implementation-plan.md),
 > [`docs/safety-model.md`](docs/safety-model.md),
@@ -42,7 +46,7 @@ docs/             # spike results and design notes
 
 Stack: Rust core + Tauri 2 (React + TypeScript in the OS webview) + clap CLI.
 Windows-first, cross-platform architecture. Apache-2.0, permissive
-dependencies only (license gate: `deny.toml` for cargo-deny in CI).
+dependencies only (license gate: `deny.toml`, executed by cargo-deny in local CI).
 
 ## Build & run
 
@@ -85,9 +89,9 @@ npm run tauri dev    # desktop app, live scans
 ## What the scanner reports
 
 - Totals: files, dirs, symlinks, errors, apparent vs. allocated bytes.
-  Allocated = on-disk blocks (Unix), hardlinked files counted once;
-  symlinks are never followed. Windows allocated size currently falls back
-  to apparent size (TODO: `GetCompressedFileSizeW`).
+  Allocated = on-disk blocks (Unix) / `GetCompressedFileSizeW` rounded to
+  cluster size (Windows, matching Explorer "Size on disk"); hardlinked
+  files counted once; symlinks are never followed.
 - Per-category totals for known heavy dirs: `node_modules`, Rust `target`,
   `.git`, Python venvs/caches, `.next`, `dist`/`build`, agent state folders
   (`.claude`, `.codex`, `.cursor`, …), `act` cache, package caches.
@@ -106,8 +110,34 @@ npm run tauri dev    # desktop app, live scans
 6. ✅ Phase 4 — SQLite history, diff, report, budget exit code
 7. ✅ Phase 5 — CLI hardening, doctor, history retention, benchmark (200k files, 0.7s)
 8. ✅ Phase 6 — GUI v0.1 (Tauri + React; CLI parity proven, shell launch pending Phase 7)
-9. 🔄 Phase 7 — Windows code paths done + cross-compiled; validation on real Windows pending ([pack](docs/windows-validation.md)); then Phase 8 CI + v0.1.0
-10. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
+9. 🔄 Phase 7 — Windows code paths done + cross-compiled; validation on real Windows pending ([pack](docs/windows-validation.md))
+10. ✅ Phase 8 (local edition) — local CI script, cargo-deny license gate, manual-only Actions workflow, release prep; publishing blocked on Phase 7 + maintainer go
+11. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
+
+## Known limitations (v0.1)
+
+- **Windows verdicts are conservative:** no supported Windows API reads
+  another process's working directory, so the running-process check is
+  Unknown there and filesystem REMOVE downgrades to NEEDS-DECISION
+  (evidence names running agent/dev processes). Nothing is ever
+  false-safe; some safe items just need a human look.
+- **Windows validation pending:** Windows paths, Docker Desktop named
+  pipe and the GUI shell are cross-compiled, not yet run on a real
+  Windows machine. No signed installer exists yet.
+- Squash/rebase merges can look unmerged (false-KEEP, never
+  false-REMOVE); remote state is as of your last `git fetch` —
+  Tidyard never fetches.
+- Docker accounting is top-N per type; shared layers make per-image
+  reclaimable an estimate. WSL2/Docker vhdx files don't shrink when
+  contents are deleted (high-water mark) — Tidyard says so in-app.
+- Age is a last-modified/last-commit hint, biased toward KEEP.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Safety rules there are
+non-negotiable. Run `./scripts/ci-local.sh` (or
+`.\scripts\ci-local.ps1`) before a PR — GitHub Actions is manual-only
+while minutes are exhausted.
 
 ## License
 
