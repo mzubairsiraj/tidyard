@@ -8,7 +8,7 @@ dirs and package caches fill developer disks — Tidyard accounts for all of
 it per category/project/agent and (in later versions) reclaims only what it
 can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 
-> **Status: Phase 6 (GUI v0.1).** Scan, Docker accounting and
+> **Status: Phase 7 preparation (Windows validation checkpoint).** Scan, Docker accounting and
 > Git worktree classification feed one item list; every item is
 > classified REMOVE / NEEDS-DECISION / KEEP-ACTIVE with reasons and
 > evidence, `tidyard plan` shows the ordered dry-run reclaim plan, and
@@ -16,12 +16,15 @@ can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 > `tidyard report` can diff against the previous scan. The Tauri +
 > React desktop GUI (dashboard, virtualized items table with proof
 > panel, plan, settings) shows the same numbers as the CLI — parity is
-> test-proven; the shell itself still needs Windows/WebView2 validation
-> (Phase 7). Everything is read-only re your data — Tidyard deletes
-> nothing. See
+> test-proven. Windows code paths (allocated size, hardlink dedup,
+> Docker named pipe + contexts, GUI free-space) are implemented and
+> cross-compiled but have never run on Windows — validation on a real
+> Windows machine is the current checkpoint, steps in
+> [`docs/windows-validation.md`](docs/windows-validation.md).
+> Everything is read-only re your data — Tidyard deletes nothing. See
 > [`docs/implementation-plan.md`](docs/implementation-plan.md),
 > [`docs/safety-model.md`](docs/safety-model.md),
-> [`docs/phase-6-results.md`](docs/phase-6-results.md) and
+> [`docs/phase-7-prep-results.md`](docs/phase-7-prep-results.md) and
 > [`docs/cli-reference.md`](docs/cli-reference.md).
 
 ## Architecture
@@ -103,7 +106,7 @@ npm run tauri dev    # desktop app, live scans
 6. ✅ Phase 4 — SQLite history, diff, report, budget exit code
 7. ✅ Phase 5 — CLI hardening, doctor, history retention, benchmark (200k files, 0.7s)
 8. ✅ Phase 6 — GUI v0.1 (Tauri + React; CLI parity proven, shell launch pending Phase 7)
-9. Phase 7 Windows validation; Phase 8 CI + v0.1.0
+9. 🔄 Phase 7 — Windows code paths done + cross-compiled; validation on real Windows pending ([pack](docs/windows-validation.md)); then Phase 8 CI + v0.1.0
 10. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
 
 ## License

@@ -3,16 +3,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tidyard_core::config::OsKind;
-use tidyard_core::{build_plan, discover, Category, Config, DiscoveryOptions, Verdict};
+use tidyard_core::{build_plan, discover, Config, DiscoveryOptions};
+#[cfg(unix)]
+use tidyard_core::{Category, Verdict};
 
 fn write(path: &Path, bytes: usize) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, vec![b'x'; bytes]).unwrap();
 }
 
+#[cfg(unix)]
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -39,8 +44,6 @@ fn backdate(path: &Path, days_ago: i64) {
         .unwrap();
     assert!(out.status.success(), "touch {path:?}");
 }
-#[cfg(not(unix))]
-fn backdate(_path: &Path, _days_ago: i64) {}
 
 /// Fixture home:
 ///   projects/old-proj/node_modules (90d old)     -> REMOVE
@@ -50,6 +53,7 @@ fn backdate(_path: &Path, _days_ago: i64) {}
 ///   .cache/act (90d)                             -> REMOVE
 ///   .claude (90d)                                -> NEEDS (never REMOVE)
 ///   .npm (fresh)                                 -> KEEP (recent cache)
+#[cfg(unix)]
 fn fixture_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();

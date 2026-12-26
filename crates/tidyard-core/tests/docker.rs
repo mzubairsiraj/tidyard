@@ -3,7 +3,9 @@
 //! No real Docker daemon is required (or touched).
 
 use tidyard_core::docker::{report_from_json, DockerEndpoint, Verdict};
-use tidyard_core::{docker_report_at, DockerError};
+#[cfg(unix)]
+use tidyard_core::docker_report_at;
+use tidyard_core::DockerError;
 
 const VERSION: &str = include_str!("fixtures/version.json");
 const DF: &str = include_str!("fixtures/system-df.json");

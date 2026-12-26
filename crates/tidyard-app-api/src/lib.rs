@@ -272,8 +272,10 @@ pub fn run_doctor(ctx: &AppContext) -> DoctorReport {
 // ------------------------------------------------------------ disk space
 
 /// Free/total bytes for the filesystem containing `path`.
-/// Unix: `statvfs`. Windows: not yet (Phase 7) — returns `None`, and the
-/// dashboard hides the free-space header rather than guessing.
+/// Unix: `statvfs`. Windows: `GetDiskFreeSpaceExW` via tidyard-core's
+/// hand-rolled FFI (Phase 7 prep — cross-compiled only, runtime
+/// validation pending). Other OSes: `None`, dashboard hides the
+/// free-space header rather than guessing.
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     disk_space_impl(path)
 }
@@ -299,9 +301,19 @@ fn disk_space_impl(path: &Path) -> Option<DiskSpace> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn disk_space_impl(path: &Path) -> Option<DiskSpace> {
+    let (total, free, available) = tidyard_core::winapi::disk_space(path)?;
+    Some(DiskSpace {
+        path: path.display().to_string(),
+        total_bytes: total,
+        free_bytes: free,
+        available_bytes: available,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn disk_space_impl(_path: &Path) -> Option<DiskSpace> {
-    // TODO(Phase 7): GetDiskFreeSpaceExW on Windows.
     None
 }
 

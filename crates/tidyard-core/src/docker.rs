@@ -16,11 +16,17 @@
 //! if prune actions / streaming endpoints make the async machinery pay
 //! for itself. See `docs/spike-2-docker-results.md`.
 //!
-//! Endpoint resolution honours `DOCKER_HOST` (`unix://`, `npipe://`,
-//! `tcp://`, `http://`); defaults are `unix:///var/run/docker.sock` on
-//! Unix and `npipe:////./pipe/docker_engine` on Windows. TLS (`https://`)
-//! and `ssh://` endpoints are reported as unsupported rather than
-//! silently downgraded.
+//! Endpoint resolution, in Docker CLI precedence order: `DOCKER_HOST`
+//! (`unix://`, `npipe://`, `tcp://`, `http://`), then the current
+//! Docker context (`currentContext` in `~/.docker/config.json` →
+//! `~/.docker/contexts/meta/*/meta.json` endpoint host — this is how
+//! Docker Desktop on Windows points at
+//! `npipe:////./pipe/dockerDesktopLinuxEngine`), then the platform
+//! default (`unix:///var/run/docker.sock` /
+//! `npipe:////./pipe/docker_engine`). TLS (`https://`) and `ssh://`
+//! endpoints are reported as unsupported rather than silently
+//! downgraded. Context reading is Phase 7 prep: unit-tested against
+//! fixture files, not yet run against a real Docker Desktop install.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -238,13 +244,68 @@ impl DockerEndpoint {
         }
     }
 
-    /// Resolve from the process environment.
+    /// Resolve from the process environment: `DOCKER_HOST`, else the
+    /// current Docker context, else the platform default.
     pub fn from_env() -> Result<Self, DockerError> {
-        Self::from_docker_host(std::env::var("DOCKER_HOST").ok().as_deref())
+        if let Ok(host) = std::env::var("DOCKER_HOST") {
+            if !host.trim().is_empty() {
+                return Self::from_docker_host(Some(&host));
+            }
+        }
+        if let Some(host) = current_context_host(&docker_config_dir()) {
+            return Self::from_docker_host(Some(&host));
+        }
+        Ok(Self::platform_default())
     }
 }
 
-/// Fetch a report from the daemon named by `DOCKER_HOST` / the default.
+/// `$DOCKER_CONFIG` or `~/.docker` — where the Docker CLI keeps
+/// `config.json` and context metadata.
+fn docker_config_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(dir);
+    }
+    crate::config::home_dir()
+        .map(|h| h.join(".docker"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".docker"))
+}
+
+/// Host of the current Docker context, if any. Reads
+/// `<dir>/config.json` `currentContext`, then scans
+/// `<dir>/contexts/meta/*/meta.json` for the entry whose `Name`
+/// matches (the directory name is a hash of the context name; scanning
+/// avoids reimplementing it) and returns its docker endpoint `Host`.
+/// Any missing/malformed file ⇒ `None` (fall through to default) —
+/// context metadata is a hint, never a hard failure. The built-in
+/// `default` context has no meta entry and yields `None`.
+fn current_context_host(dir: &std::path::Path) -> Option<String> {
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()?;
+    let current = config.get("currentContext")?.as_str()?;
+    if current.is_empty() || current == "default" {
+        return None;
+    }
+    let meta_root = dir.join("contexts").join("meta");
+    for entry in std::fs::read_dir(&meta_root).ok()?.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("meta.json")) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if meta.get("Name").and_then(|n| n.as_str()) == Some(current) {
+            return meta
+                .get("Endpoints")?
+                .get("docker")?
+                .get("Host")?
+                .as_str()
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
+/// Fetch a report from the daemon named by `DOCKER_HOST` / context / default.
 pub fn docker_report(top_n: usize) -> Result<DockerReport, DockerError> {
     let endpoint = DockerEndpoint::from_env()?;
     docker_report_at(&endpoint, top_n)
@@ -332,6 +393,37 @@ fn connect(endpoint: &DockerEndpoint) -> Result<Box<dyn ReadWrite>, DockerError>
 }
 
 fn http_get(endpoint: &DockerEndpoint, path: &str) -> Result<String, DockerError> {
+    // Windows named pipes have no read/write timeout on a plain File
+    // handle, and a wedged Docker Desktop would hang Tidyard forever.
+    // Run the exchange on a worker thread with a hard deadline. On
+    // timeout the thread stays blocked on the pipe until the daemon
+    // responds or the process exits — leaked, but bounded to one
+    // thread per wedged call and never a hung UI/CLI. (Overlapped I/O
+    // would avoid the leak; revisit if it ever bites in practice.)
+    #[cfg(windows)]
+    if let DockerEndpoint::NamedPipe(_) = endpoint {
+        let endpoint = endpoint.clone();
+        let path = path.to_string();
+        let label = endpoint.label();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(http_get_blocking(&endpoint, &path));
+        });
+        return match rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(result) => result,
+            Err(_) => Err(DockerError::Io {
+                endpoint: label,
+                source: io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Docker named pipe did not respond within 120s                      (is Docker Desktop running/wedged?)",
+                ),
+            }),
+        };
+    }
+    http_get_blocking(endpoint, path)
+}
+
+fn http_get_blocking(endpoint: &DockerEndpoint, path: &str) -> Result<String, DockerError> {
     let label = endpoint.label();
     let mut stream = connect(endpoint)?;
     let request = format!(
@@ -814,5 +906,55 @@ fn build_cache_item(raw: &RawBuildCache) -> BuildCacheItem {
         usage_count: raw.usage_count,
         verdict,
         reason,
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::current_context_host;
+
+    fn write(path: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn desktop_linux_context_host_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("config.json"),
+            r#"{"currentContext":"desktop-linux"}"#,
+        );
+        // Meta dir name is a hash in real installs; scanning must not care.
+        write(
+            &dir.path().join("contexts/meta/abc123/meta.json"),
+            r#"{"Name":"desktop-linux","Endpoints":{"docker":{"Host":"npipe:////./pipe/dockerDesktopLinuxEngine"}}}"#,
+        );
+        write(
+            &dir.path().join("contexts/meta/def456/meta.json"),
+            r#"{"Name":"other","Endpoints":{"docker":{"Host":"tcp://10.0.0.1:2375"}}}"#,
+        );
+        assert_eq!(
+            current_context_host(dir.path()).as_deref(),
+            Some("npipe:////./pipe/dockerDesktopLinuxEngine")
+        );
+    }
+
+    #[test]
+    fn default_missing_and_malformed_contexts_yield_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(current_context_host(dir.path()), None); // no config.json
+        write(
+            &dir.path().join("config.json"),
+            r#"{"currentContext":"default"}"#,
+        );
+        assert_eq!(current_context_host(dir.path()), None);
+        write(&dir.path().join("config.json"), "not json");
+        assert_eq!(current_context_host(dir.path()), None);
+        write(
+            &dir.path().join("config.json"),
+            r#"{"currentContext":"ghost"}"#,
+        );
+        assert_eq!(current_context_host(dir.path()), None); // no meta entry
     }
 }

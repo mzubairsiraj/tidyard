@@ -13,7 +13,8 @@ pub struct Totals {
     /// Sum of file lengths.
     pub apparent_bytes: u64,
     /// Bytes actually allocated on disk (Unix: blocks*512), with hardlinked
-    /// files counted once. On Windows this currently equals apparent bytes.
+    /// files counted once. On Windows: GetCompressedFileSizeW rounded to
+    /// cluster size (Phase 7 prep; runtime validation pending).
     pub allocated_bytes: u64,
     /// Entries that could not be read (permission errors etc.). Recorded,
     /// never fatal.

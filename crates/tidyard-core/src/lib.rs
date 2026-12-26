@@ -22,8 +22,9 @@
 //!   path components, not a pruning rule. Speed comes from parallelism and
 //!   from keeping per-thread aggregates that merge once at the end.
 //! - Allocated size on Unix is `blocks * 512` (`MetadataExt`), so sparse
-//!   files report honestly. On Windows we currently fall back to apparent
-//!   size; see the TODO in `allocated_size`.
+//!   files report honestly. On Windows it is `GetCompressedFileSizeW`
+//!   rounded to cluster size with file-id hardlink dedup (Phase 7 prep,
+//!   cross-compiled only — runtime validation pending, see `winapi`).
 
 pub mod category;
 pub mod classifier;
@@ -38,6 +39,8 @@ pub mod plan;
 pub mod process;
 pub mod report;
 pub mod scan;
+#[cfg(windows)]
+pub mod winapi;
 
 pub use category::Category;
 pub use classifier::{classify_items, ClassifyContext};

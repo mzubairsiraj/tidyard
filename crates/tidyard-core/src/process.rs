@@ -4,9 +4,22 @@
 //! path, the item is `KEEP-ACTIVE` — an agent may be mid-session there.
 //! Unix implementation reads `/proc/<pid>/cwd` symlinks (no new
 //! dependency, permission errors tolerated: other users' processes simply
-//! don't resolve). Windows returns `Unknown` for now — never false-safe:
-//! a `REMOVE` verdict is downgraded to `NEEDS-DECISION` when the process
-//! check cannot run. Phase 7 implements the Windows side properly.
+//! don't resolve).
+//!
+//! Windows decision (Phase 7 prep): there is NO supported Win32 API
+//! for another process's current directory. The known technique —
+//! `OpenProcess` + `NtQueryInformationProcess` + reading the PEB's
+//! `ProcessParameters.CurrentDirectory` out of the target's memory —
+//! is undocumented, bitness-dependent (32-bit processes need a
+//! different layout), and fails for elevated/other-user processes.
+//! A partial snapshot would be false-safe: "no cwd found inside the
+//! item" could just mean the agent process was unreadable. So Windows
+//! stays `Unknown` — `REMOVE` downgrades to `NEEDS-DECISION`, never
+//! false-safe — but the evidence now names agent/dev-like processes
+//! that ARE running (Toolhelp snapshot, names only) so the human
+//! deciding sees the signal. Revisit only with a completeness proof
+//! (e.g. every non-system process readable) validated on real
+//! Windows; that is a safety-rule change needing explicit approval.
 
 use crate::item::{Evidence, Item, Verdict};
 use std::path::PathBuf;
@@ -32,9 +45,13 @@ pub fn process_cwds() -> Result<Vec<(u32, PathBuf)>, String> {
         }
         Ok(out)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Err("process cwd check not implemented on this OS yet (Phase 7)".to_string())
+        Err(windows_unknown_reason())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("process cwd check not implemented on this OS yet".to_string())
     }
 }
 
@@ -91,6 +108,61 @@ pub fn apply_with_snapshot(items: &mut [Item], snapshot: Result<Vec<(u32, PathBu
                 }
             }
         }
+    }
+}
+
+/// Agent/dev-like executable names worth surfacing in evidence.
+/// Lowercase, with extension, as Toolhelp reports them.
+#[cfg(windows)]
+const AGENT_LIKE: &[&str] = &[
+    "node.exe",
+    "code.exe",
+    "cursor.exe",
+    "claude.exe",
+    "codex.exe",
+    "aider.exe",
+    "git.exe",
+    "cargo.exe",
+    "rustc.exe",
+    "docker.exe",
+    "com.docker.backend.exe",
+    "wsl.exe",
+    "python.exe",
+    "deno.exe",
+    "bun.exe",
+];
+
+#[cfg(windows)]
+fn windows_unknown_reason() -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for (_, name) in crate::winapi::process_names() {
+        let lower = name.to_ascii_lowercase();
+        if AGENT_LIKE.contains(&lower.as_str()) {
+            match counts.iter_mut().find(|(n, _)| *n == lower) {
+                Some((_, c)) => *c += 1,
+                None => counts.push((lower, 1)),
+            }
+        }
+    }
+    counts.sort();
+    let base = "Windows has no supported API for another process's cwd;                 process check is Unknown (never false-safe)";
+    if counts.is_empty() {
+        format!("{base}; no agent/dev-like processes detected running")
+    } else {
+        let list: Vec<String> = counts
+            .iter()
+            .map(|(n, c)| {
+                if *c > 1 {
+                    format!("{n} x{c}")
+                } else {
+                    n.clone()
+                }
+            })
+            .collect();
+        format!(
+            "{base}; agent/dev-like processes running: {}",
+            list.join(", ")
+        )
     }
 }
 

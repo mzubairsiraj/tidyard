@@ -68,24 +68,40 @@ impl std::error::Error for ScanError {}
 /// Allocated bytes for a file/dir.
 ///
 /// Unix: `blocks * 512` — honest for sparse files.
-/// Windows: apparent size for now.
-/// TODO(windows): use `GetCompressedFileSizeW` for allocated size
-/// (handles compression/sparse files) via the `windows` crate, and file-id
-/// based hardlink dedup via `GetFileInformationByHandle`.
+/// Windows (Phase 7 prep, not yet run on Windows):
+/// `GetCompressedFileSizeW` (compressed/sparse aware) rounded up to
+/// the volume cluster size, matching Explorer "Size on disk";
+/// directories contribute 0 (Explorer sums files). Any failure falls
+/// back to apparent size — an overestimate, never an underestimate
+/// that would hide storage. See `winapi`.
 #[cfg(unix)]
-fn allocated_size(md: &Metadata) -> u64 {
+fn allocated_size(_path: &Path, md: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     md.blocks() * 512
 }
 
-#[cfg(not(unix))]
-fn allocated_size(md: &Metadata) -> u64 {
+#[cfg(windows)]
+fn allocated_size(path: &Path, md: &Metadata) -> u64 {
+    crate::winapi::allocated_bytes(path, md.len()).unwrap_or(md.len())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn allocated_size(_path: &Path, md: &Metadata) -> u64 {
     md.len()
 }
 
-/// `(device, inode, link count)` for hardlink dedup; `None` off Unix.
+/// `(volume/device, file index/inode)` for hardlink dedup; `None`
+/// when the file has a single link or identity cannot be proven
+/// (then the file is counted — for a genuinely hardlinked file whose
+/// identity query failed this can double-count allocated bytes;
+/// Phase 7 validation checks this against a pnpm-style fixture).
+///
+/// Windows note: identity needs an opened handle
+/// (`GetFileInformationByHandle`), i.e. extra syscalls per non-empty
+/// file. Accepted for correctness (pnpm stores are hardlink farms);
+/// Phase 7 benchmark on real Windows decides if it needs narrowing.
 #[cfg(unix)]
-fn hardlink_key(md: &Metadata) -> Option<(u64, u64)> {
+fn hardlink_key(_path: &Path, md: &Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     if md.nlink() > 1 {
         Some((md.dev(), md.ino()))
@@ -94,8 +110,21 @@ fn hardlink_key(md: &Metadata) -> Option<(u64, u64)> {
     }
 }
 
-#[cfg(not(unix))]
-fn hardlink_key(_md: &Metadata) -> Option<(u64, u64)> {
+#[cfg(windows)]
+fn hardlink_key(path: &Path, md: &Metadata) -> Option<(u64, u64)> {
+    if md.len() == 0 {
+        return None; // allocated is 0 either way
+    }
+    let (volume, index, links) = crate::winapi::file_identity(path)?;
+    if links > 1 {
+        Some((volume, index))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn hardlink_key(_path: &Path, _md: &Metadata) -> Option<(u64, u64)> {
     None
 }
 
@@ -166,7 +195,7 @@ impl Visitor {
 
         if file_type.is_dir() {
             self.totals.dirs += 1;
-            let allocated = allocated_size(&md);
+            let allocated = allocated_size(path, &md);
             self.totals.allocated_bytes += allocated;
             // Ensure every directory exists in the map so subtree rollup
             // has parents to accumulate into.
@@ -186,8 +215,8 @@ impl Visitor {
         }
 
         let apparent = md.len();
-        let mut allocated = allocated_size(&md);
-        if let Some(key) = hardlink_key(&md) {
+        let mut allocated = allocated_size(path, &md);
+        if let Some(key) = hardlink_key(path, &md) {
             let mut seen = self.seen_hardlinks.lock().unwrap();
             if !seen.insert(key) {
                 allocated = 0; // already counted via another link

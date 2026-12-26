@@ -17,3 +17,5 @@ Thumbs.db
 app/src-tauri/icons/*.png
 app/src-tauri/icons/*.ico
 app/src-tauri/icons/*.icns
+app/src-tauri/icons/android/
+app/src-tauri/icons/ios/
