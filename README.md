@@ -8,17 +8,20 @@ dirs and package caches fill developer disks — Tidyard accounts for all of
 it per category/project/agent and (in later versions) reclaims only what it
 can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 
-> **Status: Phase 5 (CLI v0.1 complete + hardening).** Scan, Docker accounting and
+> **Status: Phase 6 (GUI v0.1).** Scan, Docker accounting and
 > Git worktree classification feed one item list; every item is
 > classified REMOVE / NEEDS-DECISION / KEEP-ACTIVE with reasons and
 > evidence, `tidyard plan` shows the ordered dry-run reclaim plan, and
 > scan/plan snapshots persist to a local SQLite history DB so
-> `tidyard report` can diff against the previous scan. Everything is
-> read-only re your data — Tidyard deletes nothing. GUI and reclaim
-> are later milestones. See
+> `tidyard report` can diff against the previous scan. The Tauri +
+> React desktop GUI (dashboard, virtualized items table with proof
+> panel, plan, settings) shows the same numbers as the CLI — parity is
+> test-proven; the shell itself still needs Windows/WebView2 validation
+> (Phase 7). Everything is read-only re your data — Tidyard deletes
+> nothing. See
 > [`docs/implementation-plan.md`](docs/implementation-plan.md),
-> [`docs/safety-model.md`](docs/safety-model.md) and
-> [`docs/phase-5-results.md`](docs/phase-5-results.md) and
+> [`docs/safety-model.md`](docs/safety-model.md),
+> [`docs/phase-6-results.md`](docs/phase-6-results.md) and
 > [`docs/cli-reference.md`](docs/cli-reference.md).
 
 ## Architecture
@@ -29,7 +32,8 @@ One Rust core, two thin faces — no safety logic in the frontend, ever.
 crates/
   tidyard-core/   # engine library: parallel scan, accounting, categories
   tidyard-cli/    # clap binary: `tidyard`
-app/              # Tauri 2 GUI shell + React/TypeScript frontend (skeleton)
+  tidyard-app-api/# GUI command layer over core (tested headlessly)
+app/              # Tauri 2 GUI shell + React/TypeScript frontend
 docs/             # spike results and design notes
 ```
 
@@ -67,6 +71,14 @@ cargo test --workspace                            # tests
 cargo clippy --workspace --all-targets            # lints
 ```
 
+GUI (needs Node 20+; real app also needs Tauri prerequisites):
+
+```sh
+cd app && npm install
+npm run dev          # frontend in browser, labelled demo data
+npm run tauri dev    # desktop app, live scans
+```
+
 ## What the scanner reports
 
 - Totals: files, dirs, symlinks, errors, apparent vs. allocated bytes.
@@ -90,8 +102,9 @@ cargo clippy --workspace --all-targets            # lints
 5. ✅ Phase 3 — classifier for all categories + dry-run plan (property-tested: REMOVE requires full proof)
 6. ✅ Phase 4 — SQLite history, diff, report, budget exit code
 7. ✅ Phase 5 — CLI hardening, doctor, history retention, benchmark (200k files, 0.7s)
-8. Phase 6 GUI; Phase 7 Windows validation; Phase 8 CI + v0.1.0
-9. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
+8. ✅ Phase 6 — GUI v0.1 (Tauri + React; CLI parity proven, shell launch pending Phase 7)
+9. Phase 7 Windows validation; Phase 8 CI + v0.1.0
+10. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
 
 ## License
 

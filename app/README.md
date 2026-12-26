@@ -1,43 +1,71 @@
-# Tidyard app (Tauri 2 + React + TypeScript) — skeleton
+# Tidyard app (Tauri 2 + React + TypeScript)
 
-Not scaffolded yet: Spike 1 is the scan engine, and the GUI is milestone 6
-(v0.1 GUI, after core + CLI). This folder records the intended shape so the
-core API stays GUI-friendly.
+The desktop GUI. Tauri renders it in the OS webview (WebView2 on Windows);
+HTML/CSS/JS is bundled inside the app — no browser, server or internet
+required. React + TypeScript is only the UI library inside that shell;
+all scanning/safety logic stays in Rust.
 
-## Plan
+## Layout
 
-- **Shell:** Tauri 2. The GUI renders in the OS webview (WebView2 on
-  Windows); HTML/CSS/JS is bundled inside the app — no browser, server or
-  internet required. React + TypeScript is only the UI library inside that
-  shell; all scanning/safety logic stays in `tidyard-core`.
-- **Layout when scaffolded** (via `npm create tauri-app`, React + TS + Vite
-  template, then wired to the workspace):
+```
+app/
+  package.json / package-lock.json
+  index.html, vite.config.ts, tsconfig.json
+  src/                  # React frontend (display only)
+    App.tsx             # Dashboard · Items · Item detail · Plan · Settings
+    api.ts              # IPC boundary (+ labelled demo fallback in browser)
+    types.ts            # mirrors of core serde JSON
+    demo.ts             # browser-only demo data, banner-labelled
+  src-tauri/            # Tauri 2 shell — EXCLUDED from the Cargo workspace
+    src/lib.rs          # named commands delegating to tidyard-app-api
+    tauri.conf.json     # window, CSP, bundle
+    capabilities/       # capability-scoped IPC (events only)
+    icons/icon.png
+crates/tidyard-app-api/ # GUI command layer (workspace member, tested)
+```
 
-  ```
-  app/
-    package.json          # skeleton below; real deps pinned at scaffold time
-    src/                  # React frontend: dashboard, items table, plan view
-    src-tauri/
-      Cargo.toml          # depends on tidyard-core; joins the Cargo workspace
-      src/main.rs         # Tauri commands wrapping tidyard-core calls
-      tauri.conf.json
-  ```
+## Why src-tauri is excluded from the workspace
 
-- **IPC contract:** capability-scoped Tauri commands only, e.g.
-  `scan(root) -> ScanReport` (the exact struct the CLI emits with `--json`),
-  later `classify(...)`, `plan(...)`. The frontend displays; it never
-  decides. GUI numbers must be identical to CLI numbers for the same scan.
-- **Frontend libraries (planned, all permissive):** React + TypeScript,
-  TanStack Table + TanStack Virtual for the item table, ECharts or
-  d3-hierarchy for the category treemap. Versions/licenses verified at
-  scaffold time.
-- **Screens:** Dashboard (free space, totals, growth, category bars) ·
-  Items (virtualized table, verdicts + reasons) · Item detail (safety
-  proof panel) · Plan (dry-run actions) · Settings (roots, budgets).
-  Tray + notifications in v0.2.
+Building the shell needs OS webview libraries (WebKitGTK on Linux,
+WebView2 on Windows) that headless CI/VMs may lack. The command layer
+therefore lives in `crates/tidyard-app-api`, where it is unit-tested
+headlessly — including a parity test proving GUI numbers equal CLI
+numbers on the same fixture yard. The shell itself is thin delegation.
 
-## Why not scaffold now
+## IPC contract
 
-`create-tauri-app` pulls a large npm dependency tree and the GUI cannot be
-meaningfully tested until the classifier/plan exist. The `ScanReport` JSON
-contract is already stable enough to build against when we get there.
+Named commands only; the frontend has no shell/filesystem/network access:
+
+| Command | Returns |
+|---|---|
+| `run_scan(request)` | discovery + dry-run plan + disk space + history report |
+| `cancel_scan()` | honoured between scan stages |
+| `get_report(group_by)` | history report + diff vs previous scan |
+| `get_config()` / `save_config(config)` | validated, atomic config write |
+| `run_doctor()` | read-only environment diagnostics |
+
+Progress is emitted as `scan-progress` stage events. Scans run off the
+UI thread.
+
+## Develop / build
+
+Requires Node 20+ and, for the real app, the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+(WebKitGTK on Linux; WebView2 + MSVC on Windows) plus a Rust toolchain.
+
+```sh
+cd app
+npm install
+npm run dev          # frontend in a browser with labelled demo data
+npm run build        # strict TypeScript + production bundle (dist/)
+npm run tauri dev    # real desktop app, live scans
+npm run tauri build  # installer bundle
+```
+
+Design: dark-first, rose `#F43F5E` accent. REMOVE = rose,
+NEEDS-DECISION = amber, KEEP-ACTIVE = neutral. Tray + notifications are
+v0.2. See `docs/phase-6-results.md` for build/test evidence and what
+remains for Windows validation (Phase 7).
+
+
+> Icon: `app/src-tauri/icons/icon.svg` is the committed source. Generate platform icons before bundling with `cd app && npx tauri icon src-tauri/icons/icon.svg` (generated PNG/ICO/ICNS are gitignored binaries).

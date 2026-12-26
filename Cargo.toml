@@ -1,7 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/tidyard-core", "crates/tidyard-cli"]
-# app/src-tauri joins the workspace when the Tauri shell is scaffolded (Spike 6).
+members = ["crates/tidyard-core", "crates/tidyard-cli", "crates/tidyard-app-api"]
+# app/src-tauri is deliberately excluded: building it needs OS webview
+# libraries (WebKitGTK/WebView2) that headless CI/VMs may lack. Its command
+# layer lives in crates/tidyard-app-api so it is tested in the workspace;
+# the shell itself is built with `npm run tauri build` (see app/README.md).
+exclude = ["app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

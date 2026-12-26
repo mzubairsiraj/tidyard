@@ -561,6 +561,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidyard-app-api"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tidyard-core",
+]
+
+[[package]]
 name = "tidyard-cli"
 version = "0.1.0"
 dependencies = [
