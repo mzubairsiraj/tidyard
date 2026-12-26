@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tidyard_core::{
     apply_process_check, build_plan, build_report, classify_items, config_path, config_to_toml,
-    discover, docker_report, home_dir, humanize, items_from_scan, load_config, over_budget, scan,
-    worktrees_report, ClassifyContext, DiscoveryOptions, DiscoveryReport, DockerReport, GroupBy,
-    HistoryReport, HistoryStore, Item, OsKind, Plan, ScanOptions, ScanSnapshot, WorktreesReport,
+    discover, docker_report, doctor, home_dir, humanize, items_from_scan, load_config, over_budget,
+    scan, worktrees_report, CheckStatus, ClassifyContext, DiscoveryOptions, DiscoveryReport,
+    DockerReport, GroupBy, HistoryReport, HistoryStore, Item, OsKind, Plan, ScanOptions,
+    ScanSnapshot, WorktreesReport,
 };
 
 #[derive(Parser)]
@@ -18,7 +19,8 @@ use tidyard_core::{
     about = "Tidy your dev yard — safe storage management for agentic coding",
     long_about = "Tidyard accounts for dev-machine storage (Docker, local CI, \
                   worktrees, caches) and, in later versions, reclaims only \
-                  what it can prove safe. Scanning is always read-only."
+                  what it can prove safe. Scanning is always read-only.",
+    after_long_help = "Examples:\n  tidyard scan ~/projects\n  tidyard scan --discover --json\n  tidyard plan ~/projects\n  tidyard report --by project\n  tidyard docker\n  tidyard worktrees ~/projects/repo\n  tidyard doctor\n\nExit codes: 0 ok · 1 error · 2 reclaimable estimate over configured budget (plan/report)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -106,6 +108,16 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Read-only environment diagnostics: git, Docker reachability,
+    /// config validity, history data dir, configured roots.
+    Doctor {
+        /// Config file (default: OS config dir)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit checks as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Report Docker disk usage (read-only): images, containers,
     /// volumes and build cache, with reclaimable estimates and
     /// safety labels. Honours DOCKER_HOST.
@@ -142,11 +154,36 @@ enum ConfigAction {
         json: bool,
     },
     /// Print the config file path
-    Path,
+    Path {
+        /// Emit as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // Piping into `head` must not panic on EPIPE (println! panics by
+    // default in Rust): restore the default SIGPIPE disposition.
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        signal(13, 0); // SIGPIPE, SIG_DFL
+    }
+    // Exit code 2 is reserved for "reclaimable over budget" (plan/report),
+    // so clap usage errors exit 1 instead of clap's default 2.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
     match cli.command {
         Command::Scan {
             path,
@@ -185,6 +222,7 @@ fn main() -> ExitCode {
                 let (config, _path) = loaded.unwrap();
                 let started = now_unix();
                 let history_enabled = config.history_enabled;
+                let retention = config.history_retention;
                 let Some(home) = home_dir() else {
                     eprintln!("error: could not determine home directory (HOME/USERPROFILE unset)");
                     return ExitCode::FAILURE;
@@ -202,6 +240,7 @@ fn main() -> ExitCode {
                     &report.items,
                     None,
                     started,
+                    retention,
                 );
                 if json {
                     match serde_json::to_string_pretty(&report) {
@@ -225,6 +264,7 @@ fn main() -> ExitCode {
                 top_n: top,
                 threads,
                 stay_on_device,
+                include_top_files: true,
             };
             let started = now_unix();
             match scan(&path, &options) {
@@ -242,12 +282,17 @@ fn main() -> ExitCode {
                         .as_ref()
                         .map(|(c, _)| c.history_enabled)
                         .unwrap_or(true);
+                    let retention = loaded
+                        .as_ref()
+                        .map(|(c, _)| c.history_retention)
+                        .unwrap_or(100);
                     record_history(
                         !no_history && history_enabled,
                         vec![report.root.display().to_string()],
                         &items,
                         None,
                         started,
+                        retention,
                     );
                     if json {
                         // Spike-1 report shape + unified items.
@@ -300,6 +345,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let history_enabled = config.history_enabled;
+            let retention = config.history_retention;
             let budget = config.reclaimable_budget_bytes;
             let report = discover(&DiscoveryOptions {
                 home,
@@ -315,6 +361,7 @@ fn main() -> ExitCode {
                 &report.items,
                 Some(&plan),
                 started,
+                retention,
             );
             if json {
                 let value = serde_json::json!({
@@ -393,9 +440,16 @@ fn main() -> ExitCode {
             }
         }
         Command::Config { action } => match action {
-            ConfigAction::Path => match config_path() {
+            ConfigAction::Path { json } => match config_path() {
                 Ok(p) => {
-                    println!("{}", p.display());
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"config_path": p.display().to_string(), "exists": p.exists()})
+                        );
+                    } else {
+                        println!("{}", p.display());
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -451,6 +505,41 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Doctor { config, json } => {
+            let report = doctor(config.as_deref());
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("error: could not serialize report: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("Tidyard doctor — read-only diagnostics");
+                for c in &report.checks {
+                    let mark = match c.status {
+                        CheckStatus::Ok => "✓",
+                        CheckStatus::Warn => "!",
+                        CheckStatus::Fail => "✗",
+                    };
+                    println!("  {mark} {:<18} {}", c.name, c.detail);
+                }
+                println!(
+                    "  {}",
+                    if report.healthy {
+                        "healthy (warnings allowed)"
+                    } else {
+                        "problems found — see ✗ above"
+                    }
+                );
+            }
+            if report.healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Command::Docker { json, top } => match docker_report(top) {
             Ok(report) => {
                 if json {
@@ -490,12 +579,15 @@ fn record_history(
     items: &[Item],
     plan: Option<&Plan>,
     started_at_unix: i64,
+    retention: usize,
 ) {
     if !enabled {
         return;
     }
     let snapshot = ScanSnapshot::new(roots, items.to_vec(), started_at_unix, now_unix());
-    match HistoryStore::open_default().and_then(|mut store| store.record_scan(&snapshot, plan)) {
+    match HistoryStore::open_default()
+        .and_then(|mut store| store.record_scan_retaining(&snapshot, plan, retention))
+    {
         Ok(_) => {}
         Err(e) => eprintln!("warning: history not recorded: {e}"),
     }

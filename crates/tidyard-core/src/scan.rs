@@ -27,6 +27,9 @@ pub struct ScanOptions {
     /// Do not cross filesystem boundaries (Unix device check via the
     /// walker; on Windows this is best-effort — see Phase 7 validation).
     pub stay_on_device: bool,
+    /// Collect largest-files list. Discovery turns this off (it only
+    /// needs directory aggregates) — Phase 5 benchmark hotspot.
+    pub include_top_files: bool,
 }
 
 impl Default for ScanOptions {
@@ -35,6 +38,7 @@ impl Default for ScanOptions {
             top_n: 20,
             threads: 0,
             stay_on_device: false,
+            include_top_files: true,
         }
     }
 }
@@ -42,14 +46,19 @@ impl Default for ScanOptions {
 #[derive(Debug)]
 pub enum ScanError {
     NotADirectory(PathBuf),
-    Io(std::io::Error),
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 impl fmt::Display for ScanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ScanError::NotADirectory(p) => write!(f, "not a directory: {}", p.display()),
-            ScanError::Io(e) => write!(f, "io error: {e}"),
+            ScanError::Io { path, source } => {
+                write!(f, "cannot scan {}: {source}", path.display())
+            }
         }
     }
 }
@@ -117,6 +126,7 @@ struct Shared {
 struct Visitor {
     root: PathBuf,
     top_n: usize,
+    include_top_files: bool,
     shared: Arc<Mutex<Shared>>,
     seen_hardlinks: Arc<Mutex<HashSet<(u64, u64)>>>,
     // Per-thread aggregates, merged into `shared` on drop.
@@ -201,12 +211,18 @@ impl Visitor {
             d.allocated += allocated;
         }
 
+        if !self.include_top_files {
+            return;
+        }
         self.top_files.push(FileTotal {
             path: path.to_path_buf(),
             apparent_bytes: apparent,
             allocated_bytes: allocated,
         });
-        if self.top_files.len() > 8192 {
+        // Trim rarely enough that sorting stays amortized even for
+        // large top_n (Phase 5: fixed 8192 threshold made discovery's
+        // top_n=10_000 sort ~200k entries repeatedly).
+        if self.top_files.len() > 8192.max(self.top_n.saturating_mul(8)) {
             self.trim_top_files();
         }
     }
@@ -214,7 +230,7 @@ impl Visitor {
     fn trim_top_files(&mut self) {
         self.top_files
             .sort_by_key(|f| std::cmp::Reverse(f.allocated_bytes));
-        self.top_files.truncate((self.top_n.max(1)) * 4);
+        self.top_files.truncate(self.top_n.max(1).saturating_mul(4));
     }
 }
 
@@ -251,6 +267,7 @@ impl Drop for Visitor {
 struct VisitorBuilder {
     root: PathBuf,
     top_n: usize,
+    include_top_files: bool,
     shared: Arc<Mutex<Shared>>,
     seen_hardlinks: Arc<Mutex<HashSet<(u64, u64)>>>,
 }
@@ -260,6 +277,7 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder {
         Box::new(Visitor {
             root: self.root.clone(),
             top_n: self.top_n,
+            include_top_files: self.include_top_files,
             shared: Arc::clone(&self.shared),
             seen_hardlinks: Arc::clone(&self.seen_hardlinks),
             totals: Totals::default(),
@@ -273,7 +291,15 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder {
 /// Scan `root` read-only and build a report. Never modifies anything.
 pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError> {
     let started = Instant::now();
-    let root = root.canonicalize().map_err(ScanError::Io)?;
+    let root = root.canonicalize().map_err(|source| ScanError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    // Hardening (Phase 5): absurd --top/--threads must not hang or
+    // overflow. 10k top entries and 256 walker threads are far beyond
+    // any real report; larger requests are clamped, not honoured.
+    let top_n = options.top_n.min(10_000);
+    let threads = options.threads.min(256);
     if !root.is_dir() {
         return Err(ScanError::NotADirectory(root));
     }
@@ -281,7 +307,8 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
     let shared = Arc::new(Mutex::new(Shared::default()));
     let mut builder = VisitorBuilder {
         root: root.clone(),
-        top_n: options.top_n,
+        top_n,
+        include_top_files: options.include_top_files,
         shared: Arc::clone(&shared),
         seen_hardlinks: Arc::new(Mutex::new(HashSet::new())),
     };
@@ -295,7 +322,7 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
         .parents(false)
         .follow_links(false)
         .same_file_system(options.stay_on_device)
-        .threads(options.threads)
+        .threads(threads)
         .build_parallel()
         .visit(&mut builder);
 
@@ -336,12 +363,12 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
         })
         .collect();
     top_dirs.sort_by_key(|d| std::cmp::Reverse(d.allocated_bytes));
-    top_dirs.truncate(options.top_n);
+    top_dirs.truncate(top_n);
 
     shared
         .top_files
         .sort_by_key(|f| std::cmp::Reverse(f.allocated_bytes));
-    shared.top_files.truncate(options.top_n);
+    shared.top_files.truncate(top_n);
 
     let mut categories: Vec<CategoryTotal> = shared
         .categories

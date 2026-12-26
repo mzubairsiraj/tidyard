@@ -43,6 +43,10 @@ pub struct Config {
     /// Unset = never exit 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaimable_budget_bytes: Option<u64>,
+    /// Keep at most this many history scans (Phase 5 retention).
+    /// Older scans (with their items/plans) are pruned after insert.
+    #[serde(default = "default_history_retention")]
+    pub history_retention: usize,
 }
 
 fn default_schema_version() -> u32 {
@@ -50,6 +54,9 @@ fn default_schema_version() -> u32 {
 }
 fn default_min_age_days() -> u64 {
     30
+}
+fn default_history_retention() -> usize {
+    100
 }
 
 impl Default for Config {
@@ -62,6 +69,7 @@ impl Default for Config {
             categories: CategoryToggles::default(),
             history_enabled: true,
             reclaimable_budget_bytes: None,
+            history_retention: default_history_retention(),
         }
     }
 }
@@ -216,6 +224,27 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    let invalid = |message: String| ConfigError::Invalid {
+        path: path.to_path_buf(),
+        message,
+    };
+    if config.min_age_days > 36_500 {
+        return Err(invalid(format!(
+            "min_age_days {} is implausibly large (max 36500)",
+            config.min_age_days
+        )));
+    }
+    if config.history_retention == 0 || config.history_retention > 10_000 {
+        return Err(invalid(format!(
+            "history_retention {} out of range (1..=10000)",
+            config.history_retention
+        )));
+    }
+    for root in &config.roots {
+        if root.as_os_str().is_empty() {
+            return Err(invalid("roots must not contain empty paths".into()));
+        }
+    }
     if config.schema_version != SCHEMA_VERSION {
         return Err(ConfigError::Invalid {
             path: path.to_path_buf(),
@@ -309,5 +338,25 @@ mod tests {
             config_path_for(Path::new("C:\\Users\\dev"), OsKind::Windows)
                 .ends_with("tidyard/config.toml")
         );
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    #[test]
+    fn rejects_implausible_values() {
+        for text in [
+            "min_age_days = 999999999\n",
+            "history_retention = 0\n",
+            "history_retention = 99999\n",
+            "roots = [\"\"]\n",
+        ] {
+            let err = parse_config(text, Path::new("bad.toml")).unwrap_err();
+            assert!(err.to_string().contains("invalid config"), "{text}: {err}");
+        }
+        let cfg = parse_config("history_retention = 5\n", Path::new("ok.toml")).unwrap();
+        assert_eq!(cfg.history_retention, 5);
+        assert_eq!(Config::default().history_retention, 100);
     }
 }

@@ -811,6 +811,7 @@ fn inspect_worktree(
                 top_n: 5,
                 threads: 0,
                 stay_on_device: false,
+                include_top_files: false,
             },
         )
         .ok()

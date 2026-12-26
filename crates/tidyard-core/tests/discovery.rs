@@ -268,6 +268,7 @@ fn stay_on_device_scan_still_works() {
             top_n: 20,
             threads: 0,
             stay_on_device: true,
+            include_top_files: true,
         },
     )
     .unwrap();

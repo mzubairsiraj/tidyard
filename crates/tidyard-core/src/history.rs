@@ -343,6 +343,18 @@ impl HistoryStore {
         snapshot: &ScanSnapshot,
         plan: Option<&Plan>,
     ) -> Result<i64, HistoryError> {
+        self.record_scan_retaining(snapshot, plan, 100)
+    }
+
+    /// Like [`Self::record_scan`], then prunes all but the newest
+    /// `retention` scans in the same transaction (items/plans follow
+    /// via ON DELETE CASCADE). `retention` is clamped to >= 1.
+    pub fn record_scan_retaining(
+        &mut self,
+        snapshot: &ScanSnapshot,
+        plan: Option<&Plan>,
+        retention: usize,
+    ) -> Result<i64, HistoryError> {
         let path = self.path.clone();
         let roots_json = serde_json::to_string(&snapshot.roots).unwrap_or_else(|_| "[]".into());
         let totals_json = serde_json::to_string(&snapshot.totals).unwrap_or_else(|_| "{}".into());
@@ -404,6 +416,12 @@ impl HistoryStore {
             )
             .map_err(|e| sql_err(&path, e))?;
         }
+        tx.execute(
+            "DELETE FROM scans WHERE id NOT IN
+             (SELECT id FROM scans ORDER BY id DESC LIMIT ?1)",
+            params![retention.max(1) as i64],
+        )
+        .map_err(|e| sql_err(&path, e))?;
         tx.commit().map_err(|e| sql_err(&path, e))?;
         Ok(scan_id)
     }

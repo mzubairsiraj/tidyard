@@ -8,7 +8,7 @@ dirs and package caches fill developer disks — Tidyard accounts for all of
 it per category/project/agent and (in later versions) reclaims only what it
 can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 
-> **Status: Phase 4 (history + report).** Scan, Docker accounting and
+> **Status: Phase 5 (CLI v0.1 complete + hardening).** Scan, Docker accounting and
 > Git worktree classification feed one item list; every item is
 > classified REMOVE / NEEDS-DECISION / KEEP-ACTIVE with reasons and
 > evidence, `tidyard plan` shows the ordered dry-run reclaim plan, and
@@ -18,7 +18,8 @@ can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 > are later milestones. See
 > [`docs/implementation-plan.md`](docs/implementation-plan.md),
 > [`docs/safety-model.md`](docs/safety-model.md) and
-> [`docs/phase-4-results.md`](docs/phase-4-results.md).
+> [`docs/phase-5-results.md`](docs/phase-5-results.md) and
+> [`docs/cli-reference.md`](docs/cli-reference.md).
 
 ## Architecture
 
@@ -57,9 +58,11 @@ cargo build --release -p tidyard-cli
 ./target/release/tidyard report --history         # list recorded scans
 ./target/release/tidyard config show              # effective config (TOML)
 ./target/release/tidyard config path              # config file location
+./target/release/tidyard doctor                   # read-only environment diagnostics
 # scan/plan record history by default (--no-history or history_enabled=false skips).
 # Exit codes: 0 ok, 1 error, 2 reclaimable estimate over reclaimable_budget_bytes
 # (config, optional; plan/report only — for CI/agent use).
+# History keeps the newest history_retention scans (default 100).
 cargo test --workspace                            # tests
 cargo clippy --workspace --all-targets            # lints
 ```
@@ -86,8 +89,9 @@ cargo clippy --workspace --all-targets            # lints
 4. ✅ Phase 2 — unified item model, discovery, config
 5. ✅ Phase 3 — classifier for all categories + dry-run plan (property-tested: REMOVE requires full proof)
 6. ✅ Phase 4 — SQLite history, diff, report, budget exit code
-7. Phase 5 CLI hardening; Phase 6 GUI; Phase 7 Windows validation; Phase 8 CI + v0.1.0
-8. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
+7. ✅ Phase 5 — CLI hardening, doctor, history retention, benchmark (200k files, 0.7s)
+8. Phase 6 GUI; Phase 7 Windows validation; Phase 8 CI + v0.1.0
+9. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
 
 ## License
 

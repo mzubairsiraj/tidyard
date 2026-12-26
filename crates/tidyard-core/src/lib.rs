@@ -1,6 +1,6 @@
 //! Tidyard core engine.
 //!
-//! Phase 4 scope: a read-only, parallel directory scanner, Docker
+//! Phase 5 scope: a read-only, parallel directory scanner, Docker
 //! read-only accounting (see `docker`), Git worktree safety
 //! classification (see `git`), unified into one item model (see `item`)
 //! with discovery of known locations and TOML config (see `discovery`,
@@ -30,6 +30,7 @@ pub mod classifier;
 pub mod config;
 pub mod discovery;
 pub mod docker;
+pub mod doctor;
 pub mod git;
 pub mod history;
 pub mod item;
@@ -46,6 +47,7 @@ pub use config::{
 };
 pub use discovery::{discover, known_locations, DiscoveryOptions, DiscoveryReport};
 pub use docker::{docker_report, docker_report_at, DockerEndpoint, DockerError, DockerReport};
+pub use doctor::{doctor, CheckStatus, DoctorCheck, DoctorReport};
 pub use git::{worktrees_report, GitError, WorktreeInfo, WorktreesReport};
 pub use history::{
     build_report, data_dir, diff_snapshots, group_totals, history_db_path, over_budget, GroupBy,

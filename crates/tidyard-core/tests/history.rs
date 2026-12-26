@@ -179,3 +179,29 @@ fn corrupt_db_is_clear_error_not_panic() {
     let text = err.to_string();
     assert!(text.contains("history database"), "{text}");
 }
+
+#[test]
+fn retention_prunes_old_scans_items_and_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = HistoryStore::open(&dir.path().join("history.db")).unwrap();
+    let mut last_id = 0;
+    for i in 0..5 {
+        let items = vec![item(
+            "fs:/yard/a/node_modules",
+            Category::NodeModules,
+            10_000 + i * 100,
+            Verdict::Remove,
+        )];
+        let plan = build_plan(&items, 1_700_000_000 + i as i64);
+        let snap = ScanSnapshot::new(vec!["/yard".into()], items, i as i64, i as i64 + 1);
+        last_id = store.record_scan_retaining(&snap, Some(&plan), 2).unwrap();
+    }
+    assert_eq!(store.scan_count().unwrap(), 2, "only newest 2 kept");
+    let scans = store.list_scans(10).unwrap();
+    assert_eq!(scans[0].id, last_id);
+    assert!(store.previous_scan(last_id).unwrap().is_some());
+    // Pruned scans' items/plans cascaded away: latest still loads fully.
+    let latest = store.latest_scan().unwrap().unwrap();
+    assert_eq!(latest.items.len(), 1);
+    assert_eq!(latest.totals.allocated_bytes, 10_400);
+}

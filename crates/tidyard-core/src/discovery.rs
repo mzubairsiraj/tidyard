@@ -353,6 +353,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
         top_n: 10_000,
         threads: 0,
         stay_on_device: config.stay_on_device,
+        include_top_files: false,
     };
 
     let overlaps = |scanned: &[PathBuf], path: &Path| {
