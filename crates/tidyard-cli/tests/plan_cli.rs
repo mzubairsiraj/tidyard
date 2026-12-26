@@ -47,6 +47,7 @@ fn plan_cli_json_and_human() {
             .arg(&config)
             .args(extra)
             .env("HOME", h)
+            .env("TIDYARD_DATA_DIR", h.join("data"))
             .output()
             .unwrap()
     };

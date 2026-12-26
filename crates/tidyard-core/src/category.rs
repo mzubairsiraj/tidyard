@@ -6,10 +6,10 @@
 //! never imply "safe to delete"; that judgement is the classifier's job in
 //! a later spike.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
     NodeModules,
@@ -50,6 +50,50 @@ impl Category {
             Category::DockerBuildCache => "docker build cache",
             Category::Other => "other",
         }
+    }
+
+    /// Stable snake_case key (DB storage, JSON).
+    pub fn key(self) -> &'static str {
+        match self {
+            Category::NodeModules => "node_modules",
+            Category::RustTarget => "rust_target",
+            Category::Git => "git",
+            Category::PythonVenv => "python_venv",
+            Category::PythonCache => "python_cache",
+            Category::NextBuild => "next_build",
+            Category::BuildOutput => "build_output",
+            Category::AgentState => "agent_state",
+            Category::LocalCiCache => "local_ci_cache",
+            Category::PackageCache => "package_cache",
+            Category::Worktree => "worktree",
+            Category::DockerImage => "docker_image",
+            Category::DockerContainer => "docker_container",
+            Category::DockerVolume => "docker_volume",
+            Category::DockerBuildCache => "docker_build_cache",
+            Category::Other => "other",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Category> {
+        Some(match key {
+            "node_modules" => Category::NodeModules,
+            "rust_target" => Category::RustTarget,
+            "git" => Category::Git,
+            "python_venv" => Category::PythonVenv,
+            "python_cache" => Category::PythonCache,
+            "next_build" => Category::NextBuild,
+            "build_output" => Category::BuildOutput,
+            "agent_state" => Category::AgentState,
+            "local_ci_cache" => Category::LocalCiCache,
+            "package_cache" => Category::PackageCache,
+            "worktree" => Category::Worktree,
+            "docker_image" => Category::DockerImage,
+            "docker_container" => Category::DockerContainer,
+            "docker_volume" => Category::DockerVolume,
+            "docker_build_cache" => Category::DockerBuildCache,
+            "other" => Category::Other,
+            _ => return None,
+        })
     }
 
     /// Category for a single directory name, if it is a known heavy dir.

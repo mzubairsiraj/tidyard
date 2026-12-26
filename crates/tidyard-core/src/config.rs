@@ -34,6 +34,15 @@ pub struct Config {
     pub stay_on_device: bool,
     #[serde(default)]
     pub categories: CategoryToggles,
+    /// Persist scan/plan snapshots to the local history DB (Phase 4).
+    /// `--no-history` on the CLI overrides this per run.
+    #[serde(default = "yes")]
+    pub history_enabled: bool,
+    /// Optional reclaimable-bytes budget. When set and a report/plan's
+    /// reclaimable estimate exceeds it, the CLI exits 2 (CI/agent use).
+    /// Unset = never exit 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimable_budget_bytes: Option<u64>,
 }
 
 fn default_schema_version() -> u32 {
@@ -51,6 +60,8 @@ impl Default for Config {
             min_age_days: default_min_age_days(),
             stay_on_device: false,
             categories: CategoryToggles::default(),
+            history_enabled: true,
+            reclaimable_budget_bytes: None,
         }
     }
 }

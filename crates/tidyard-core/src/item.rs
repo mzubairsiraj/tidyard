@@ -16,12 +16,12 @@ use crate::category::Category;
 use crate::docker::DockerReport;
 use crate::git::WorktreesReport;
 use crate::report::ScanReport;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Safety verdict shared by every adapter. Labels only in v0.1 — nothing
 /// deletes. Unknown is never `Remove`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     /// Candidate for a future reclaim plan (proof re-checked then).
     #[serde(rename = "REMOVE")]
@@ -35,6 +35,15 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    pub fn from_label(label: &str) -> Option<Verdict> {
+        match label {
+            "REMOVE" => Some(Verdict::Remove),
+            "NEEDS-DECISION" => Some(Verdict::NeedsDecision),
+            "KEEP-ACTIVE" => Some(Verdict::KeepActive),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Verdict::Remove => "REMOVE",
@@ -45,7 +54,7 @@ impl Verdict {
 }
 
 /// One proof item behind a verdict (GUI proof panel renders these).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub name: String,
     /// "pass" | "fail" | "unknown"
@@ -78,7 +87,7 @@ impl Evidence {
 }
 
 /// One accountable thing in the dev yard.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     /// Stable-ish identifier: `fs:<path>`, `docker:image:<id>`,
     /// `worktree:<path>`, … Unique within one report.

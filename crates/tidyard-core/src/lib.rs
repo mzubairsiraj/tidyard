@@ -1,14 +1,15 @@
 //! Tidyard core engine.
 //!
-//! Phase 3 scope: a read-only, parallel directory scanner, Docker
+//! Phase 4 scope: a read-only, parallel directory scanner, Docker
 //! read-only accounting (see `docker`), Git worktree safety
 //! classification (see `git`), unified into one item model (see `item`)
 //! with discovery of known locations and TOML config (see `discovery`,
 //! `config`), accounting for
 //! storage by category, with apparent vs. allocated bytes and hardlink dedup.
 //! No deletion anywhere — classification (see `classifier`) and the dry-run
-//! reclaim plan (see `plan`) are labels and documentation only; reclaim
-//! comes later
+//! reclaim plan (see `plan`) are labels and documentation only; scan
+//! snapshots persist to Tidyard's own SQLite history DB (see `history`)
+//! for diffs/reports. Reclaim comes later
 //! (see `docs/` and the MVP architecture document).
 //!
 //! Design notes:
@@ -30,6 +31,7 @@ pub mod config;
 pub mod discovery;
 pub mod docker;
 pub mod git;
+pub mod history;
 pub mod item;
 pub mod plan;
 pub mod process;
@@ -45,6 +47,11 @@ pub use config::{
 pub use discovery::{discover, known_locations, DiscoveryOptions, DiscoveryReport};
 pub use docker::{docker_report, docker_report_at, DockerEndpoint, DockerError, DockerReport};
 pub use git::{worktrees_report, GitError, WorktreeInfo, WorktreesReport};
+pub use history::{
+    build_report, data_dir, diff_snapshots, group_totals, history_db_path, over_budget, GroupBy,
+    GroupTotal, HistoryError, HistoryReport, HistoryStore, ScanDiff, ScanMeta, ScanSnapshot,
+    SnapshotTotals,
+};
 pub use item::{
     category_totals, items_from_docker, items_from_scan, items_from_worktrees, Evidence, Item,
     Verdict,

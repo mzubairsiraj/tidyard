@@ -5,10 +5,10 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tidyard_core::{
-    apply_process_check, build_plan, classify_items, config_path, config_to_toml, discover,
-    docker_report, home_dir, humanize, items_from_scan, load_config, scan, worktrees_report,
-    ClassifyContext, DiscoveryOptions, DiscoveryReport, DockerReport, Item, OsKind, Plan,
-    ScanOptions, WorktreesReport,
+    apply_process_check, build_plan, build_report, classify_items, config_path, config_to_toml,
+    discover, docker_report, home_dir, humanize, items_from_scan, load_config, over_budget, scan,
+    worktrees_report, ClassifyContext, DiscoveryOptions, DiscoveryReport, DockerReport, GroupBy,
+    HistoryReport, HistoryStore, Item, OsKind, Plan, ScanOptions, ScanSnapshot, WorktreesReport,
 };
 
 #[derive(Parser)]
@@ -43,6 +43,9 @@ enum Command {
         /// Skip Docker during discovery
         #[arg(long)]
         no_docker: bool,
+        /// Do not record this scan in the history DB
+        #[arg(long)]
+        no_history: bool,
         /// Emit the full report as JSON
         #[arg(long)]
         json: bool,
@@ -67,11 +70,35 @@ enum Command {
         /// Skip Docker during discovery
         #[arg(long)]
         no_docker: bool,
+        /// Do not record this scan/plan in the history DB
+        #[arg(long)]
+        no_history: bool,
         /// Emit the plan as JSON
         #[arg(long)]
         json: bool,
         /// How many actions to list in human output
         #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    /// Report from history: latest scan totals (by category/project/
+    /// agent) + diff vs the previous scan. Exit code 2 when the
+    /// reclaimable estimate exceeds the configured budget
+    /// (reclaimable_budget_bytes; unset = never).
+    Report {
+        /// Group latest totals by category, project or agent
+        #[arg(long, value_parser = ["category", "project", "agent"], default_value = "category")]
+        by: String,
+        /// List recorded scans instead of the latest report
+        #[arg(long)]
+        history: bool,
+        /// Config file (default: OS config dir; see `tidyard config path`)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit the report as JSON
+        #[arg(long)]
+        json: bool,
+        /// How many diff entries to list in human output
+        #[arg(long, default_value_t = 10)]
         top: usize,
     },
     /// Show effective config or its file path
@@ -126,6 +153,7 @@ fn main() -> ExitCode {
             discover: discover_flag,
             config: config_file,
             no_docker,
+            no_history,
             json,
             top,
             threads,
@@ -155,6 +183,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 let (config, _path) = loaded.unwrap();
+                let started = now_unix();
+                let history_enabled = config.history_enabled;
                 let Some(home) = home_dir() else {
                     eprintln!("error: could not determine home directory (HOME/USERPROFILE unset)");
                     return ExitCode::FAILURE;
@@ -166,6 +196,13 @@ fn main() -> ExitCode {
                     include_docker: !no_docker,
                     docker_top_n: top,
                 });
+                record_history(
+                    !no_history && history_enabled,
+                    report.roots_scanned.clone(),
+                    &report.items,
+                    None,
+                    started,
+                );
                 if json {
                     match serde_json::to_string_pretty(&report) {
                         Ok(text) => println!("{text}"),
@@ -189,6 +226,7 @@ fn main() -> ExitCode {
                 threads,
                 stay_on_device,
             };
+            let started = now_unix();
             match scan(&path, &options) {
                 Ok(report) => {
                     let project = report
@@ -200,6 +238,17 @@ fn main() -> ExitCode {
                     apply_process_check(&mut items);
                     let min_age_days = loaded.as_ref().map(|(c, _)| c.min_age_days).unwrap_or(30);
                     classify_items(&mut items, &ClassifyContext::now(min_age_days));
+                    let history_enabled = loaded
+                        .as_ref()
+                        .map(|(c, _)| c.history_enabled)
+                        .unwrap_or(true);
+                    record_history(
+                        !no_history && history_enabled,
+                        vec![report.root.display().to_string()],
+                        &items,
+                        None,
+                        started,
+                    );
                     if json {
                         // Spike-1 report shape + unified items.
                         let mut value = match serde_json::to_value(&report) {
@@ -231,9 +280,11 @@ fn main() -> ExitCode {
             discover: _discover,
             config: config_file,
             no_docker,
+            no_history,
             json,
             top,
         } => {
+            let started = now_unix();
             let (mut config, _path) = match load_config(config_file.as_deref()) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -248,6 +299,8 @@ fn main() -> ExitCode {
                 eprintln!("error: could not determine home directory (HOME/USERPROFILE unset)");
                 return ExitCode::FAILURE;
             };
+            let history_enabled = config.history_enabled;
+            let budget = config.reclaimable_budget_bytes;
             let report = discover(&DiscoveryOptions {
                 home,
                 os: OsKind::current(),
@@ -255,17 +308,22 @@ fn main() -> ExitCode {
                 include_docker: !no_docker,
                 docker_top_n: 50,
             });
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let plan = build_plan(&report.items, now_unix);
+            let plan = build_plan(&report.items, now_unix());
+            record_history(
+                !no_history && history_enabled,
+                report.roots_scanned.clone(),
+                &report.items,
+                Some(&plan),
+                started,
+            );
             if json {
                 let value = serde_json::json!({
                     "plan": plan,
                     "roots_scanned": report.roots_scanned,
                     "errors": report.errors,
                     "notes": report.notes,
+                    "budget_bytes": budget,
+                    "over_budget": over_budget(plan.totals.est_bytes, budget),
                 });
                 println!(
                     "{}",
@@ -273,8 +331,66 @@ fn main() -> ExitCode {
                 );
             } else {
                 print_plan(&plan, &report, top);
+                if over_budget(plan.totals.est_bytes, budget) {
+                    println!(
+                        "  OVER BUDGET: reclaimable estimate {} exceeds budget {} (exit 2)",
+                        humanize(plan.totals.est_bytes),
+                        humanize(budget.unwrap_or(0))
+                    );
+                }
             }
-            ExitCode::SUCCESS
+            if over_budget(plan.totals.est_bytes, budget) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Command::Report {
+            by,
+            history,
+            config: config_file,
+            json,
+            top,
+        } => {
+            let (config, _path) = match load_config(config_file.as_deref()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut store = match HistoryStore::open_default() {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if history {
+                return print_history_list(&mut store, json);
+            }
+            let group_by = GroupBy::parse(&by).unwrap_or(GroupBy::Category);
+            match build_report(&store, group_by, config.reclaimable_budget_bytes) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        print_report(&report, top);
+                    }
+                    if report.over_budget {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Command::Config { action } => match action {
             ConfigAction::Path => match config_path() {
@@ -356,6 +472,229 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Persist a snapshot; history failure degrades to a warning — the
+/// scan/plan result stands (read-only promise to user data is kept;
+/// the DB is Tidyard's own file).
+fn record_history(
+    enabled: bool,
+    roots: Vec<String>,
+    items: &[Item],
+    plan: Option<&Plan>,
+    started_at_unix: i64,
+) {
+    if !enabled {
+        return;
+    }
+    let snapshot = ScanSnapshot::new(roots, items.to_vec(), started_at_unix, now_unix());
+    match HistoryStore::open_default().and_then(|mut store| store.record_scan(&snapshot, plan)) {
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: history not recorded: {e}"),
+    }
+}
+
+/// UTC date-time from unix seconds (no chrono dependency).
+fn fmt_unix(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn signed_humanize(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{}", humanize(delta as u64))
+    } else if delta < 0 {
+        format!("-{}", humanize(delta.unsigned_abs()))
+    } else {
+        "0 B".to_string()
+    }
+}
+
+fn print_history_list(store: &mut HistoryStore, json: bool) -> ExitCode {
+    match store.list_scans(50) {
+        Ok(scans) => {
+            if json {
+                let value = serde_json::json!({
+                    "db_path": store.path().display().to_string(),
+                    "scans": scans,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).unwrap_or_default()
+                );
+            } else if scans.is_empty() {
+                println!(
+                    "Tidyard history — no scans recorded yet ({})",
+                    store.path().display()
+                );
+                println!("  Run `tidyard scan --discover` or `tidyard plan` first.");
+            } else {
+                println!(
+                    "Tidyard history — {} ({})",
+                    scans.len(),
+                    store.path().display()
+                );
+                for scan in &scans {
+                    println!(
+                        "  #{} {} · {} items · allocated {} · reclaimable est. {} · roots: {}",
+                        scan.id,
+                        fmt_unix(scan.finished_at_unix),
+                        scan.totals.items,
+                        humanize(scan.totals.allocated_bytes),
+                        humanize(scan.totals.reclaimable_bytes),
+                        scan.roots.join(", ")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_report(report: &HistoryReport, top: usize) {
+    let Some(latest) = &report.latest else {
+        println!("Tidyard report — no history yet");
+        if let Some(message) = &report.message {
+            println!("  {message}");
+        }
+        println!("  history DB: {}", report.db_path);
+        return;
+    };
+    println!(
+        "Tidyard report — scan #{} at {} ({} scans recorded)",
+        latest.id,
+        fmt_unix(latest.finished_at_unix),
+        report.scan_count
+    );
+    println!(
+        "  {} items · apparent {} · allocated {} · reclaimable estimate {} (REMOVE items only)",
+        latest.totals.items,
+        humanize(latest.totals.apparent_bytes),
+        humanize(latest.totals.allocated_bytes),
+        humanize(latest.totals.reclaimable_bytes)
+    );
+    if !report.groups.is_empty() {
+        println!("\nBy {} (allocated):", report.group_by);
+        for g in &report.groups {
+            println!(
+                "  {:>10}  {:>10} apparent  {:>10} reclaimable est.  {:>4} items  {}",
+                humanize(g.allocated_bytes),
+                humanize(g.apparent_bytes),
+                humanize(g.reclaimable_bytes),
+                g.items,
+                g.name
+            );
+        }
+    }
+    match (&report.previous, &report.diff) {
+        (Some(prev), Some(diff)) => {
+            println!(
+                "\nSince scan #{} ({}): allocated {} · apparent {} · reclaimable est. {} · items {:+}",
+                prev.id,
+                fmt_unix(prev.finished_at_unix),
+                signed_humanize(diff.delta_allocated_bytes),
+                signed_humanize(diff.delta_apparent_bytes),
+                signed_humanize(diff.delta_reclaimable_bytes),
+                diff.delta_items
+            );
+            let changed: Vec<_> = diff
+                .by_category
+                .iter()
+                .filter(|c| c.delta_allocated_bytes != 0)
+                .take(top)
+                .collect();
+            if !changed.is_empty() {
+                println!("  Category changes:");
+                for c in changed {
+                    println!(
+                        "    {:>11}  {} ({} -> {})",
+                        signed_humanize(c.delta_allocated_bytes),
+                        c.label,
+                        humanize(c.prev_allocated_bytes),
+                        humanize(c.allocated_bytes)
+                    );
+                }
+            }
+            if !diff.top_movers.is_empty() {
+                println!("  Top movers:");
+                for m in diff.top_movers.iter().take(top) {
+                    println!(
+                        "    {:>11}  {} ({})",
+                        signed_humanize(m.delta_allocated_bytes),
+                        m.path_or_ref,
+                        m.category_label
+                    );
+                }
+            }
+            if diff.new_count > 0 {
+                println!(
+                    "  New items: {} ({})",
+                    diff.new_count,
+                    humanize(diff.new_bytes)
+                );
+                for n in diff.new_items.iter().take(top) {
+                    println!(
+                        "    {:>10}  {} ({})",
+                        humanize(n.allocated_bytes),
+                        n.path_or_ref,
+                        n.category_label
+                    );
+                }
+            }
+            if diff.gone_count > 0 {
+                println!(
+                    "  Gone items: {} ({})",
+                    diff.gone_count,
+                    humanize(diff.gone_bytes)
+                );
+                for g in diff.gone_items.iter().take(top) {
+                    println!(
+                        "    {:>10}  {} ({})",
+                        humanize(g.prev_allocated_bytes),
+                        g.path_or_ref,
+                        g.category_label
+                    );
+                }
+            }
+        }
+        _ => println!("\nNo previous scan to diff against yet — run another scan later."),
+    }
+    if report.over_budget {
+        println!(
+            "  OVER BUDGET: reclaimable estimate {} exceeds budget {} (exit 2)",
+            humanize(latest.totals.reclaimable_bytes),
+            humanize(report.budget_bytes.unwrap_or(0))
+        );
+    }
+    println!("  history DB: {}", report.db_path);
 }
 
 fn print_human(report: &tidyard_core::ScanReport, items: &[Item]) {

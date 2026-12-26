@@ -8,15 +8,17 @@ dirs and package caches fill developer disks — Tidyard accounts for all of
 it per category/project/agent and (in later versions) reclaims only what it
 can *prove* is safe. No blind `prune --volumes`, no deleting unpushed work.
 
-> **Status: Phase 3 (classifier + dry-run plan).** Scan, Docker
-> accounting and Git worktree classification feed one item list; every
-> item is classified REMOVE / NEEDS-DECISION / KEEP-ACTIVE with reasons
-> and evidence, and `tidyard plan` shows the ordered dry-run reclaim
-> plan. Everything is read-only — Tidyard deletes nothing. History,
-> GUI and reclaim are later milestones. See
+> **Status: Phase 4 (history + report).** Scan, Docker accounting and
+> Git worktree classification feed one item list; every item is
+> classified REMOVE / NEEDS-DECISION / KEEP-ACTIVE with reasons and
+> evidence, `tidyard plan` shows the ordered dry-run reclaim plan, and
+> scan/plan snapshots persist to a local SQLite history DB so
+> `tidyard report` can diff against the previous scan. Everything is
+> read-only re your data — Tidyard deletes nothing. GUI and reclaim
+> are later milestones. See
 > [`docs/implementation-plan.md`](docs/implementation-plan.md),
 > [`docs/safety-model.md`](docs/safety-model.md) and
-> [`docs/phase-3-results.md`](docs/phase-3-results.md).
+> [`docs/phase-4-results.md`](docs/phase-4-results.md).
 
 ## Architecture
 
@@ -50,8 +52,14 @@ cargo build --release -p tidyard-cli
 ./target/release/tidyard scan --discover          # roots + known locations + Docker, classified
 ./target/release/tidyard plan                     # dry-run reclaim plan (deletes nothing)
 ./target/release/tidyard plan ~/projects --json   # plan as JSON
+./target/release/tidyard report                   # latest scan + diff vs previous
+./target/release/tidyard report --by project      # group by category|project|agent
+./target/release/tidyard report --history         # list recorded scans
 ./target/release/tidyard config show              # effective config (TOML)
 ./target/release/tidyard config path              # config file location
+# scan/plan record history by default (--no-history or history_enabled=false skips).
+# Exit codes: 0 ok, 1 error, 2 reclaimable estimate over reclaimable_budget_bytes
+# (config, optional; plan/report only — for CI/agent use).
 cargo test --workspace                            # tests
 cargo clippy --workspace --all-targets            # lints
 ```
@@ -77,8 +85,9 @@ cargo clippy --workspace --all-targets            # lints
 3. ✅ Spike 3 — Git safety classification (merged/pushed/dirty/ignored proof; REMOVE only when all proven)
 4. ✅ Phase 2 — unified item model, discovery, config
 5. ✅ Phase 3 — classifier for all categories + dry-run plan (property-tested: REMOVE requires full proof)
-6. Phase 4 history; Phase 5 CLI hardening; Phase 6 GUI; Phase 7 Windows validation; Phase 8 CI + v0.1.0
-7. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
+6. ✅ Phase 4 — SQLite history, diff, report, budget exit code
+7. Phase 5 CLI hardening; Phase 6 GUI; Phase 7 Windows validation; Phase 8 CI + v0.1.0
+8. v0.2 — quarantine/reclaim, byte budgets/policies, scheduling
 
 ## License
 
