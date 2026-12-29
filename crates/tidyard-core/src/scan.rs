@@ -68,12 +68,15 @@ impl std::error::Error for ScanError {}
 /// Allocated bytes for a file/dir.
 ///
 /// Unix: `blocks * 512` — honest for sparse files.
-/// Windows (Phase 7 prep, not yet run on Windows):
-/// `GetCompressedFileSizeW` (compressed/sparse aware) rounded up to
-/// the volume cluster size, matching Explorer "Size on disk";
-/// directories contribute 0 (Explorer sums files). Any failure falls
-/// back to apparent size — an overestimate, never an underestimate
-/// that would hide storage. See `winapi`.
+/// Windows: Explorer "Size on disk" = stored bytes rounded up to the
+/// volume cluster size. For ordinary files stored == apparent, so the
+/// result is pure arithmetic (Phase C: no per-file syscall — validation
+/// measured 721k files in 80-89 s with a `GetCompressedFileSizeW` +
+/// handle-open per file). Only compressed/sparse/cloud-recall files,
+/// where stored can differ from apparent, still query
+/// `GetCompressedFileSizeW`. Directories contribute 0 (Explorer sums
+/// files). Any failure falls back to apparent size — an overestimate,
+/// never an underestimate that would hide storage. See `winapi`.
 #[cfg(unix)]
 fn allocated_size(_path: &Path, md: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -82,7 +85,33 @@ fn allocated_size(_path: &Path, md: &Metadata) -> u64 {
 
 #[cfg(windows)]
 fn allocated_size(path: &Path, md: &Metadata) -> u64 {
-    crate::winapi::allocated_bytes(path, md.len()).unwrap_or(md.len())
+    use std::os::windows::fs::MetadataExt;
+    crate::winapi::allocated_bytes(path, md.len(), md.file_attributes()).unwrap_or(md.len())
+}
+
+/// Round `bytes` up to a whole number of `cluster`-sized allocation
+/// units. Pure; shared by the Windows allocated-size paths and tested
+/// on every OS.
+#[cfg(any(windows, test))]
+pub(crate) fn cluster_rounded(bytes: u64, cluster: u64) -> u64 {
+    let cluster = cluster.max(1);
+    bytes.div_ceil(cluster) * cluster
+}
+
+/// Windows file attributes where stored bytes can differ from apparent
+/// size, so allocated size must be queried, not computed:
+/// COMPRESSED, SPARSE_FILE, OFFLINE, RECALL_ON_OPEN,
+/// RECALL_ON_DATA_ACCESS (cloud placeholders). Everything else stores
+/// exactly `apparent` bytes.
+#[cfg(any(windows, test))]
+pub(crate) fn stored_size_needs_query(file_attributes: u32) -> bool {
+    const COMPRESSED: u32 = 0x0000_0800;
+    const SPARSE_FILE: u32 = 0x0000_0200;
+    const OFFLINE: u32 = 0x0000_1000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    file_attributes & (COMPRESSED | SPARSE_FILE | OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS)
+        != 0
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -163,6 +192,14 @@ struct Visitor {
     categories: HashMap<Category, Agg>,
     dirs: HashMap<PathBuf, Agg>,
     top_files: Vec<FileTotal>,
+    /// Hardlink keys this thread has already resolved against the
+    /// shared set; repeats skip the shared mutex (Phase C).
+    local_seen_hardlinks: HashSet<(u64, u64)>,
+    /// Direct-aggregate cache for the most recent parent directory:
+    /// the walker visits siblings consecutively, so most files avoid
+    /// a PathBuf allocation + hash of a long path (Phase C).
+    cur_parent: Option<PathBuf>,
+    cur_parent_agg: Agg,
 }
 
 impl Visitor {
@@ -217,9 +254,28 @@ impl Visitor {
         let apparent = md.len();
         let mut allocated = allocated_size(path, &md);
         if let Some(key) = hardlink_key(path, &md) {
-            let mut seen = self.seen_hardlinks.lock().unwrap();
-            if !seen.insert(key) {
+            if self.local_seen_hardlinks.contains(&key) {
                 allocated = 0; // already counted via another link
+            } else {
+                let mut seen = self.seen_hardlinks.lock().unwrap();
+                if !seen.insert(key) {
+                    allocated = 0; // already counted via another link
+                }
+                self.local_seen_hardlinks.insert(key);
+            }
+        }
+        // Newest file mtime: agent-activity evidence (Phase C). The
+        // metadata is already fetched; this is free on both OSes.
+        if let Ok(mtime) = md.modified() {
+            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                let secs = dur.as_secs() as i64;
+                if self
+                    .totals
+                    .newest_file_mtime_unix
+                    .is_none_or(|cur| secs > cur)
+                {
+                    self.totals.newest_file_mtime_unix = Some(secs);
+                }
             }
         }
 
@@ -234,10 +290,13 @@ impl Visitor {
         c.allocated += allocated;
 
         if let Some(parent) = path.parent() {
-            let d = self.dirs.entry(parent.to_path_buf()).or_default();
-            d.files += 1;
-            d.apparent += apparent;
-            d.allocated += allocated;
+            if self.cur_parent.as_deref() != Some(parent) {
+                self.flush_cur_parent();
+                self.cur_parent = Some(parent.to_path_buf());
+            }
+            self.cur_parent_agg.files += 1;
+            self.cur_parent_agg.apparent += apparent;
+            self.cur_parent_agg.allocated += allocated;
         }
 
         if !self.include_top_files {
@@ -253,6 +312,13 @@ impl Visitor {
         // top_n=10_000 sort ~200k entries repeatedly).
         if self.top_files.len() > 8192.max(self.top_n.saturating_mul(8)) {
             self.trim_top_files();
+        }
+    }
+
+    fn flush_cur_parent(&mut self) {
+        if let Some(parent) = self.cur_parent.take() {
+            let agg = std::mem::take(&mut self.cur_parent_agg);
+            self.dirs.entry(parent).or_default().add(agg);
         }
     }
 
@@ -275,6 +341,7 @@ impl ignore::ParallelVisitor for Visitor {
 
 impl Drop for Visitor {
     fn drop(&mut self) {
+        self.flush_cur_parent();
         self.trim_top_files();
         let mut shared = self.shared.lock().unwrap();
         shared.totals.files += self.totals.files;
@@ -283,6 +350,15 @@ impl Drop for Visitor {
         shared.totals.apparent_bytes += self.totals.apparent_bytes;
         shared.totals.allocated_bytes += self.totals.allocated_bytes;
         shared.totals.errors += self.totals.errors;
+        if let Some(mtime) = self.totals.newest_file_mtime_unix {
+            if shared
+                .totals
+                .newest_file_mtime_unix
+                .is_none_or(|cur| mtime > cur)
+            {
+                shared.totals.newest_file_mtime_unix = Some(mtime);
+            }
+        }
         for (cat, agg) in self.categories.drain() {
             shared.categories.entry(cat).or_default().add(agg);
         }
@@ -313,6 +389,9 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder {
             categories: HashMap::new(),
             dirs: HashMap::new(),
             top_files: Vec::new(),
+            local_seen_hardlinks: HashSet::new(),
+            cur_parent: None,
+            cur_parent_agg: Agg::default(),
         })
     }
 }
@@ -421,4 +500,37 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
         top_files: shared.top_files,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cluster_rounded, stored_size_needs_query};
+
+    #[test]
+    fn cluster_rounding_matches_explorer_fixture() {
+        // Validation fixture (2026-12-29): 100_000 B file -> 100 KiB,
+        // 12_345 B -> 16 KiB, 10 B -> 4 KiB on a 4 KiB-cluster volume.
+        assert_eq!(cluster_rounded(100_000, 4096), 102_400);
+        assert_eq!(cluster_rounded(12_345, 4096), 16_384);
+        assert_eq!(cluster_rounded(10, 4096), 4096);
+        assert_eq!(cluster_rounded(0, 4096), 0);
+        assert_eq!(cluster_rounded(4096, 4096), 4096);
+        assert_eq!(cluster_rounded(4097, 4096), 8192);
+        assert_eq!(cluster_rounded(123, 0), 123); // degenerate cluster
+    }
+
+    #[test]
+    fn only_special_attributes_need_stored_size_query() {
+        const NORMAL: u32 = 0x80;
+        const ARCHIVE: u32 = 0x20;
+        const READONLY: u32 = 0x1;
+        assert!(!stored_size_needs_query(NORMAL));
+        assert!(!stored_size_needs_query(ARCHIVE | READONLY));
+        assert!(stored_size_needs_query(0x800)); // COMPRESSED
+        assert!(stored_size_needs_query(0x200)); // SPARSE_FILE
+        assert!(stored_size_needs_query(0x1000)); // OFFLINE
+        assert!(stored_size_needs_query(0x40000)); // RECALL_ON_OPEN
+        assert!(stored_size_needs_query(0x400000)); // RECALL_ON_DATA_ACCESS
+        assert!(stored_size_needs_query(ARCHIVE | 0x800));
+    }
 }

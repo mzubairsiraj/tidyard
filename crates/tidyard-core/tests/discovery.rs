@@ -278,3 +278,20 @@ fn stay_on_device_scan_still_works() {
     .unwrap();
     assert_eq!(report.totals.apparent_bytes, 3_100);
 }
+
+#[test]
+fn windows_vhdx_note_has_no_stretched_spaces() {
+    // Phase C: the note literal carried runs of spaces from source
+    // wrapping, visible verbatim in plan output on Windows.
+    let home = tempfile::tempdir().unwrap();
+    let mut opts = options(home.path(), vec![]);
+    opts.os = OsKind::Windows;
+    let report = discover(&opts);
+    let note = report
+        .notes
+        .iter()
+        .find(|n| n.contains("vhdx"))
+        .expect("windows discovery emits vhdx note");
+    assert!(!note.contains("  "), "stretched spaces in note: {note:?}");
+    assert!(note.contains("does not shrink"));
+}

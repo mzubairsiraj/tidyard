@@ -133,6 +133,12 @@ pub struct WorktreeInfo {
     /// Commits in HEAD not on any remote-tracking branch.
     /// None = no remote / unknown (never treated as pushed).
     pub unpushed_commits: Option<u64>,
+    /// Newest file mtime inside the worktree (unix seconds), from the
+    /// size scan. Agent-activity evidence only (Phase C): recent
+    /// mtimes suggest something may be working here, but this never
+    /// changes the verdict — that would be a safety-rule change
+    /// needing explicit approval. See docs/agent-active-detection.md.
+    pub newest_file_mtime_unix: Option<i64>,
     pub size: Option<WorktreeSize>,
     pub verdict: Verdict,
     pub reasons: Vec<String>,
@@ -609,7 +615,7 @@ pub fn worktrees_report(path: &Path) -> Result<WorktreesReport, GitError> {
         caveats: vec![
             "No fetch was performed: pushed/merged state reflects local remote-tracking refs as of the last fetch.".into(),
             "Squash-merged or rebase-merged branches look unmerged to ancestry checks (known false-KEEP; never a false REMOVE).".into(),
-            "Running-process / agent-session detection is not implemented yet — a REMOVE verdict does not prove no agent is using the worktree.".into(),
+            "A REMOVE verdict proves git state only, not that no agent is using the worktree. Recent file activity is shown as evidence; process/agent-session detection is designed in docs/agent-active-detection.md, not yet a verdict input.".into(),
             "Main worktree size includes the shared .git directory; linked worktrees do not.".into(),
             "Age is last-commit age, not last-use.".into(),
         ],
@@ -803,8 +809,8 @@ fn inspect_worktree(
         )),
     }
 
-    // Size via Spike 1 scanner.
-    let size = if exists && !w.bare {
+    // Size via Spike 1 scanner (also yields newest file mtime).
+    let scan_report = if exists && !w.bare {
         scan(
             dir,
             &ScanOptions {
@@ -815,15 +821,46 @@ fn inspect_worktree(
             },
         )
         .ok()
-        .map(|r| WorktreeSize {
-            files: r.totals.files,
-            apparent_bytes: r.totals.apparent_bytes,
-            allocated_bytes: r.totals.allocated_bytes,
-            categories: r.categories,
-        })
     } else {
         None
     };
+    let newest_file_mtime_unix = scan_report
+        .as_ref()
+        .and_then(|r| r.totals.newest_file_mtime_unix);
+    let size = scan_report.map(|r| WorktreeSize {
+        files: r.totals.files,
+        apparent_bytes: r.totals.apparent_bytes,
+        allocated_bytes: r.totals.allocated_bytes,
+        categories: r.categories,
+    });
+
+    // Recent-activity evidence (Phase C, evidence only — verdict is
+    // decided by git proof alone until Muhammad approves a rule
+    // change; see docs/agent-active-detection.md).
+    const RECENT_ACTIVITY_SECS: i64 = 60 * 60;
+    match newest_file_mtime_unix {
+        Some(mtime) if now_unix - mtime < RECENT_ACTIVITY_SECS => {
+            let mins = ((now_unix - mtime).max(0)) / 60;
+            checks.push(Check::unknown(
+                "recent-activity",
+                format!(
+                    "newest file modified {mins}m ago — possible active agent; \
+                     evidence only, verdict unchanged"
+                ),
+            ));
+        }
+        Some(mtime) => {
+            let hours = ((now_unix - mtime).max(0)) / 3600;
+            checks.push(Check::pass(
+                "recent-activity",
+                format!("no file modified in the last 60m (newest {hours}h ago)"),
+            ));
+        }
+        None => checks.push(Check::unknown(
+            "recent-activity",
+            "no file mtimes available (bare/missing/empty)",
+        )),
+    }
 
     let signals = Signals {
         is_main,
@@ -841,7 +878,16 @@ fn inspect_worktree(
         unpushed,
         size_known: size.is_some(),
     };
-    let (verdict, reasons) = classify(&signals);
+    let (verdict, mut reasons) = classify(&signals);
+    if let Some(mtime) = newest_file_mtime_unix {
+        if now_unix - mtime < RECENT_ACTIVITY_SECS {
+            let mins = ((now_unix - mtime).max(0)) / 60;
+            reasons.push(format!(
+                "recent activity: newest file modified {mins}m ago — possible \
+                 active agent (evidence only; verdict unchanged)"
+            ));
+        }
+    }
 
     WorktreeInfo {
         path: w.path.clone(),
@@ -864,6 +910,7 @@ fn inspect_worktree(
         ahead_of_upstream: ahead,
         behind_upstream: behind,
         unpushed_commits: unpushed,
+        newest_file_mtime_unix,
         size,
         verdict,
         reasons,

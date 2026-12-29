@@ -350,7 +350,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
     if options.os == OsKind::Windows {
         // In-app vhdx caveat (Phase 7): shown on Dashboard scan notes.
         notes.push(
-            "WSL2/Docker Desktop store data in a virtual disk (vhdx) that              does not shrink when files are deleted inside it — reclaiming              there frees space inside the VM, not immediately on the host              drive. Compaction is a separate, guided step (v0.2)."
+            "WSL2/Docker Desktop store data in a virtual disk (vhdx) that does not shrink when files are deleted inside it — reclaiming there frees space inside the VM, not immediately on the host drive. Compaction is a separate, guided step (v0.2)."
                 .to_string(),
         );
     }

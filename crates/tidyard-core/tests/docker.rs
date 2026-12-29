@@ -40,7 +40,10 @@ fn fixture_totals_match_docker_df_shape() {
     assert_eq!(report.build_cache.total, 3);
     assert_eq!(report.build_cache.active, 1);
     assert_eq!(report.build_cache.size_bytes, 1_600_000_000);
-    assert_eq!(report.build_cache.reclaimable_bytes, 1_500_000_000);
+    // Phase C: reclaimable excludes the 1.2 GB unused-but-Shared record
+    // (also referenced by image layers), matching `docker system df`.
+    // Only the 0.3 GB unused unshared record counts.
+    assert_eq!(report.build_cache.reclaimable_bytes, 300_000_000);
 
     assert!(!report.caveats.is_empty());
 }
@@ -84,11 +87,21 @@ fn fixture_safety_labels() {
 
     let in_use = report.top_build_cache.iter().find(|c| c.in_use).unwrap();
     assert_eq!(in_use.verdict, Verdict::KeepActive);
-    assert!(report
+    // Unused + Shared => NEEDS-DECISION (prune frees nothing while the
+    // referencing images exist); unused + unshared => REMOVE.
+    let shared = report
         .top_build_cache
         .iter()
-        .filter(|c| !c.in_use)
-        .all(|c| c.verdict == Verdict::Remove));
+        .find(|c| !c.in_use && c.shared)
+        .unwrap();
+    assert_eq!(shared.verdict, Verdict::NeedsDecision);
+    assert!(shared.reason.contains("shared"));
+    let unshared = report
+        .top_build_cache
+        .iter()
+        .find(|c| !c.in_use && !c.shared)
+        .unwrap();
+    assert_eq!(unshared.verdict, Verdict::Remove);
 }
 
 #[test]

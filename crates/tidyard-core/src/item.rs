@@ -300,8 +300,9 @@ pub fn items_from_docker(report: &DockerReport) -> Vec<Item> {
         item.evidence.push(Evidence::pass(
             "docker",
             format!(
-                "in_use={} last_used={}",
+                "in_use={} shared={} last_used={}",
                 cache.in_use,
+                cache.shared,
                 cache.last_used_at.as_deref().unwrap_or("unknown")
             ),
         ));

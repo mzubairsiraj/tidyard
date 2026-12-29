@@ -19,6 +19,11 @@ pub struct Totals {
     /// Entries that could not be read (permission errors etc.). Recorded,
     /// never fatal.
     pub errors: u64,
+    /// Newest file modification time seen (unix seconds), if any file
+    /// reported one. Agent-activity evidence only (Phase C): a recent
+    /// mtime suggests something may be working in the tree; it never
+    /// changes a verdict by itself.
+    pub newest_file_mtime_unix: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

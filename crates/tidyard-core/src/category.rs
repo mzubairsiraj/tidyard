@@ -130,9 +130,13 @@ impl Category {
         }
         if let Ok(rel) = path.strip_prefix(root) {
             // Only directory components count, not the file name itself.
-            let mut comps: Vec<_> = rel.components().collect();
-            comps.pop();
-            for comp in comps {
+            // Peekable iteration avoids collecting components per file
+            // (Phase C: this runs once per scanned file).
+            let mut comps = rel.components().peekable();
+            while let Some(comp) = comps.next() {
+                if comps.peek().is_none() {
+                    break; // last component is the file/dir name itself
+                }
                 if let Some(name) = comp.as_os_str().to_str() {
                     if let Some(cat) = Category::from_dir_name(name) {
                         return cat;

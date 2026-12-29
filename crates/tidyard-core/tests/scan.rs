@@ -100,3 +100,23 @@ fn symlinks_not_followed() {
     assert_eq!(report.totals.symlinks, 2);
     assert_eq!(report.totals.apparent_bytes, 4000);
 }
+
+#[test]
+fn newest_file_mtime_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.txt"), 10);
+    let report = scan(dir.path(), &ScanOptions::default()).unwrap();
+    let mtime = report
+        .totals
+        .newest_file_mtime_unix
+        .expect("file mtime reported");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!((now - mtime).abs() < 60, "mtime {mtime} vs now {now}");
+
+    let empty = tempfile::tempdir().unwrap();
+    let report = scan(empty.path(), &ScanOptions::default()).unwrap();
+    assert_eq!(report.totals.newest_file_mtime_unix, None);
+}

@@ -27,7 +27,7 @@ one of three verdicts, always with reasons and evidence you can inspect:
 | Docker image | Dangling or unused per the daemon, unique bytes counted (shared layers excluded) | In use ⇒ KEEP-ACTIVE. Tagged-but-unused ⇒ NEEDS-DECISION |
 | Docker container | Stopped | Running ⇒ KEEP-ACTIVE |
 | Docker volume | Anonymous **and** unreferenced only | **Named volumes are never auto-remove candidates** — a stopped database looks exactly like free space until you delete it. NEEDS-DECISION always |
-| Docker build cache | Not in use per the daemon | In use ⇒ KEEP-ACTIVE |
+| Docker build cache | Not in use **and not Shared** per the daemon (Shared = also referenced by image layers; prune frees nothing while they exist — matches `docker system df` reclaimable) | In use ⇒ KEEP-ACTIVE. Unused but Shared ⇒ NEEDS-DECISION, never planned as reclaim |
 | `.git` directory | Never directly | KEEP-ACTIVE — removal happens via the worktree action |
 | Everything else (project files) | Never | NEEDS-DECISION |
 

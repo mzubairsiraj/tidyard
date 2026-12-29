@@ -15,10 +15,10 @@
 //! so callers fall back conservatively (apparent size, Unknown
 //! process check) — never false-safe.
 //!
-//! NOT YET RUN ON WINDOWS. Cross-compiled with
-//! `cargo check --target x86_64-pc-windows-gnu` in the Linux VM;
-//! runtime behaviour is Phase 7 validation on Muhammad's machine
-//! (see `docs/windows-validation.md`).
+//! Validated on Muhammad's Windows machine 2026-12-29 (doctor,
+//! allocated/hardlink fixture exact, Docker pipe live). Phase C
+//! performance work: ordinary files no longer pay a
+//! `GetCompressedFileSizeW` call per file (see `allocated_bytes`).
 
 #![cfg(windows)]
 
@@ -117,34 +117,51 @@ extern "system" {
 /// (the prefix requires absolute, normalized paths).
 fn wide_path(path: &Path) -> Vec<u16> {
     let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let text = String::from_utf16_lossy(&raw);
-    let prefixed: Option<String> = if text.starts_with(r"\\?\") {
-        None
-    } else if let Some(rest) = text.strip_prefix(r"\\") {
-        Some(format!(r"\\?\UNC\{rest}"))
-    } else if text.len() >= 3
-        && text.as_bytes()[1] == b':'
-        && (text.as_bytes()[2] == b'\\' || text.as_bytes()[2] == b'/')
-    {
-        Some(format!(r"\\?\{}", text.replace('/', "\\")))
+    const BS: u16 = b'\\' as u16;
+    const FS: u16 = b'/' as u16;
+    const Q: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    let already_extended =
+        raw.len() >= 4 && raw[0] == BS && raw[1] == BS && raw[2] == Q && raw[3] == BS;
+    let is_unc = !already_extended && raw.len() >= 2 && raw[0] == BS && raw[1] == BS;
+    let is_drive_absolute = raw.len() >= 3
+        && (raw[0] as u8).is_ascii_alphabetic()
+        && raw[1] == COLON
+        && (raw[2] == BS || raw[2] == FS);
+    // Phase C: build the prefixed path directly in UTF-16. The old
+    // version round-tripped through String (lossy conversion + format!)
+    // on every call, i.e. twice per scanned file.
+    let mut out: Vec<u16> = if already_extended {
+        raw
+    } else if is_unc {
+        let mut v: Vec<u16> = "\\\\?\\UNC\\".encode_utf16().collect();
+        v.extend_from_slice(&raw[2..]);
+        v
+    } else if is_drive_absolute {
+        let mut v: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+        v.extend(raw.iter().map(|&c| if c == FS { BS } else { c }));
+        v
     } else {
-        None
+        raw
     };
-    match prefixed {
-        Some(p) => OsStr::new(&p)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect(),
-        None => raw.into_iter().chain(std::iter::once(0)).collect(),
-    }
+    out.push(0);
+    out
 }
 
 /// Actual storage bytes for a file (compressed/sparse aware), rounded
 /// up to the volume cluster size to match Explorer's "Size on disk".
 /// `None` on any failure — caller falls back to apparent size.
-pub fn allocated_bytes(path: &Path, apparent: u64) -> Option<u64> {
+pub fn allocated_bytes(path: &Path, apparent: u64, file_attributes: u32) -> Option<u64> {
     if apparent == 0 {
         return Some(0); // empty file: no data clusters (MFT-resident)
+    }
+    let cluster = cluster_size(path).unwrap_or(4096).max(1);
+    if !crate::scan::stored_size_needs_query(file_attributes) {
+        // Ordinary file: stored bytes == apparent bytes, and Explorer
+        // rounds up to whole clusters. Identical result to querying
+        // GetCompressedFileSizeW (which returns the file size for
+        // uncompressed files) without opening the file (Phase C).
+        return Some(crate::scan::cluster_rounded(apparent, cluster));
     }
     let wide = wide_path(path);
     let mut high: u32 = 0;
@@ -163,15 +180,33 @@ pub fn allocated_bytes(path: &Path, apparent: u64) -> Option<u64> {
         }
     }
     let stored = ((high as u64) << 32) | low as u64;
-    // For uncompressed files GetCompressedFileSizeW returns the file
-    // size, not cluster-rounded; Explorer rounds up to whole clusters.
-    let cluster = cluster_size(path).unwrap_or(4096).max(1);
-    Some(stored.div_ceil(cluster) * cluster)
+    Some(crate::scan::cluster_rounded(stored, cluster))
 }
 
 /// Cluster (allocation unit) size for the volume containing `path`,
 /// cached per drive root. `None` if the query fails.
 fn cluster_size(path: &Path) -> Option<u64> {
+    // Fast path (Phase C): drive-letter paths resolve through a
+    // thread-local cache keyed by the letter — no allocation, no
+    // cross-thread mutex. This runs once per scanned file; the old
+    // version allocated two Strings and locked a global Mutex each
+    // time, serializing the parallel walker.
+    if let Some(letter) = drive_letter(path) {
+        thread_local! {
+            static DRIVE_CLUSTERS: std::cell::RefCell<HashMap<u8, Option<u64>>> =
+                std::cell::RefCell::new(HashMap::new());
+        }
+        return DRIVE_CLUSTERS.with(|cache| {
+            if let Some(hit) = cache.borrow().get(&letter) {
+                return *hit;
+            }
+            let root = format!("{}:\\", letter as char);
+            let value = query_cluster_size(&root);
+            cache.borrow_mut().insert(letter, value);
+            value
+        });
+    }
+    // UNC / other shapes: rare, keep the global-cache path.
     let owned = path.to_string_lossy().into_owned();
     let text = owned
         .strip_prefix(r"\\?\UNC\")
@@ -194,7 +229,29 @@ fn cluster_size(path: &Path) -> Option<u64> {
     if let Some(hit) = cache.lock().unwrap().get(&root) {
         return *hit;
     }
-    let wide: Vec<u16> = OsStr::new(&root)
+    let value = query_cluster_size(&root);
+    cache.lock().unwrap().insert(root, value);
+    value
+}
+
+/// Drive letter byte for `X:\...` and `\\?\X:\...` paths, without
+/// allocating. `None` for UNC/relative/other shapes.
+fn drive_letter(path: &Path) -> Option<u8> {
+    let text = path.to_str()?;
+    let bytes = text.strip_prefix(r"\\?\").unwrap_or(text).as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Some(bytes[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn query_cluster_size(root: &str) -> Option<u64> {
+    let wide: Vec<u16> = OsStr::new(root)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -209,13 +266,11 @@ fn cluster_size(path: &Path) -> Option<u64> {
             std::ptr::null_mut(),
         )
     };
-    let value = if ok != 0 && sectors > 0 && bytes > 0 {
+    if ok != 0 && sectors > 0 && bytes > 0 {
         Some(sectors as u64 * bytes as u64)
     } else {
         None
-    };
-    cache.lock().unwrap().insert(root, value);
-    value
+    }
 }
 
 /// `(volume_serial, file_index, number_of_links)` for hardlink dedup.

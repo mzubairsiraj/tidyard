@@ -694,9 +694,15 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
         total: build_cache.len() as u64,
         active: build_cache.iter().filter(|c| c.in_use).count() as u64,
         size_bytes: build_cache.iter().map(|c| c.size_bytes).sum(),
+        // Phase C: align with `docker system df`. A cache record with
+        // `Shared: true` is also referenced by image layers, so
+        // `docker builder prune` does not free its bytes while those
+        // images exist — Docker excludes it from reclaimable, and so
+        // do we. Validation evidence: 118 records, 0 active, total
+        // 14.19GB; df reclaimable 10.82GB, not the full total.
         reclaimable_bytes: build_cache
             .iter()
-            .filter(|c| !c.in_use)
+            .filter(|c| !c.in_use && !c.shared)
             .map(|c| c.size_bytes)
             .sum(),
     };
@@ -736,6 +742,11 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
             "On Docker Desktop / WSL2, reclaiming inside Docker does not \
              shrink the VM disk image (vhdx) on the host — that needs a \
              separate, consented compaction step."
+                .to_string(),
+            "Build-cache reclaimable excludes records Docker marks Shared \
+             (also referenced by image layers); builder prune would not \
+             free those bytes while the images exist — matching \
+             `docker system df`."
                 .to_string(),
             "Labels are read-only advice (Spike 2); Tidyard deletes nothing.".to_string(),
         ],
@@ -888,6 +899,16 @@ fn volume_item(raw: &RawVolume) -> VolumeItem {
 fn build_cache_item(raw: &RawBuildCache) -> BuildCacheItem {
     let (verdict, reason) = if raw.in_use {
         (Verdict::KeepActive, "build cache in use".to_string())
+    } else if raw.shared {
+        // Shared with image layers: prune would not free these bytes
+        // while the referencing images exist (Phase C, matches
+        // `docker system df` reclaimable). Never planned as reclaim.
+        (
+            Verdict::NeedsDecision,
+            "unused but shared with image layers — builder prune would \
+             not free these bytes while those images exist"
+                .to_string(),
+        )
     } else {
         (
             Verdict::Remove,
