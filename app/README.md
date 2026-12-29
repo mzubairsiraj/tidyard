@@ -62,7 +62,7 @@ npm run tauri dev    # real desktop app, live scans
 npm run tauri build  # installer bundle
 ```
 
-Design: dark-first, rose `#F43F5E` accent. REMOVE = rose,
+Design: surveyor's ledger — graphite neutrals, quiet chrome, rose `#F43F5E` reserved for reclaimable bytes only (see `docs/ui-redesign.md`). REMOVE = rose,
 NEEDS-DECISION = amber, KEEP-ACTIVE = neutral. Tray + notifications are
 v0.2. See `docs/phase-6-results.md` for build/test evidence and what
 remains for Windows validation (Phase 7).
