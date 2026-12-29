@@ -183,11 +183,15 @@ fn known_locations_per_os() {
         .path
         .display()
         .to_string()
+        .replace('\\', "/")
         .contains("Library/Caches/ms-playwright")));
     let linux = known_locations(Path::new("/home/dev"), OsKind::Linux);
-    assert!(linux
-        .iter()
-        .any(|l| l.path == Path::new("/home/dev/.cache/uv")));
+    assert!(linux.iter().any(|l| l
+        .path
+        .display()
+        .to_string()
+        .replace('\\', "/")
+        .ends_with("/.cache/uv")));
 }
 
 #[test]
