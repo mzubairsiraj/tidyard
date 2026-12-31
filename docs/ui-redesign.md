@@ -88,3 +88,99 @@ Function is unchanged: scan with progress/cancel, Docker toggle,
 virtualized items with search/filter/sort, proof panel, dry-run
 plan, settings save/load with validation, doctor. No safety logic
 in the frontend; named Tauri commands only.
+
+## Round 2 (2026-12-31) — rejected round 1, full unslop process
+
+Muhammad reviewed the round-1 video and rejected it: "still look
+complete AI slop, no UI improvements, no UX improvement — use unslop
+at full potential". He was right. Round 1 removed the slop signs but
+landed on the template fallback unslop's signs.md warns about:
+cleaned-up generic dashboard (sidebar, stat strip, category bars,
+empty table), no moment, no world, zero UX change. Removing slop is
+only half the job; round 1 stopped there.
+
+Process this time: cloned heydamir/unslop and read SKILL.md plus
+references/signs.md, tokens.md, visuals.md, refs.md, effects.md and
+examples/ in full, then audit → direction → nine passes.
+
+### Audit of round 1 (against signs.md "Template look")
+
+- Swap the name and the screen fits any disk tool: sidebar + four
+  figures + horizontal bars is the template, merely de-purpled.
+- No bright element: colour was rationed so hard that nothing
+  carried the screen; the chart was five grey bars.
+- No UX improvement: same screens, same flows, same 5 demo items
+  making every screen look empty; proof panel collapsed the path
+  column to zero width; doctor results rendered below the fold.
+- Copy said "Dashboard" — a word from every template, not from
+  this product ("tidy your dev yard" was in the tagline and
+  nowhere in the interface).
+
+### Direction (five lines)
+
+- **Product.** Read-only storage accounting for agentic coding that
+  shows what is safe to reclaim and proves why.
+- **Character.** Surveyed, stamped, unhurried.
+- **World.** A surveyor's plot plan at night: districts, plots,
+  boundary lines, mono measurements, a stamp on every verdict.
+- **Moments.** (1) The yard map — the whole disk as proportional
+  plots grouped into category districts, rose where reclaimable.
+  (2) The proof drawer, where the verdict stamp lands rotated,
+  like ink on a survey record.
+- **Signature.** The verdict stamp (square tick + mono verdict),
+  and plots that behave like land: hover reads the boundary,
+  click opens the deed (proof).
+
+### Passes / what changed
+
+1. **Spacing** — top bar instead of sidebar (the map needs width);
+   4px grid; district labels on the survey grid.
+2. **Colour** — warm slate ramp (#121311 bg, paper-warm text
+   #ece7dd), rose only on reclaimable plots/figures, amber only
+   needs-decision, grey keep. No purple tint, no green, no
+   gradients/glows (grid paper is hairline rules, not a wash).
+3. **Icons** — brand mark is now the yard in miniature (plots, one
+   rose); nav is text tabs; no emoji anywhere.
+4. **Copy** — "Yard" not "Dashboard"; headline is a sentence with
+   the two numbers that matter; plain labels throughout.
+5. **Type** — serif (Georgia/system) for headline and figures,
+   system sans for UI, mono for measurements/paths/stamps;
+   tabular numbers; sentence case.
+6. **Layout** — headline + figures, verdict strip (clickable
+   filters with counts/bytes), yard map (2fr) beside a rail of
+   top offenders / growing fastest / category ledger.
+7. **Details** — squarified treemap districts with mono district
+   labels and sizes; plot hover readout line; running-total track
+   per plan group; nested radii; focus rings.
+8. **Visuals** — the yard map is the visual, built from the
+   product's own data; no generated imagery (app screen).
+9. **Motion** — 140–240ms ease-out, drawer slide, scan sweep on
+   the top bar; nothing loops except scan progress.
+
+### UX changes (not just skin)
+
+- Dashboard answers in five seconds: accounted, reclaimable, free,
+  growth, top offenders, growing fastest — map is interactive
+  (hover readout, click plot → proof, keyboard-focusable plots).
+- Verdict chips with counts + bytes filter Items from both Yard
+  and Items; filter carries across screens.
+- Items: proof is an overlay drawer — path column can no longer
+  collapse (round-1 bug fixed by construction); arrow-key
+  navigation + Enter/Esc; selected vs focused rows read apart;
+  sticky header; denser realistic rows.
+- Plan: grouped by category with subtotals and a running-total
+  track; safest-first order explained in four lines.
+- Settings: two-column grouped sections; doctor results scroll
+  into view when they land.
+- Scan: stage checklist on first run, progress sweep + stage in
+  the strip on rescan, cancel in the top bar; designed empty
+  state (unsurveyed plot with corner marks + CTA).
+- Demo data: 47 items modelled on a real agentic-coding machine
+  (build-cache records, act image, pnpm store, worktree
+  node_modules, .codex, trivy-cache volume); totals/plan computed
+  from items so the demo cannot contradict itself. Demo strip
+  stays small and muted.
+
+Credit: method from unslop by Damir Sokolovsky
+([@heydamir](https://x.com/heydamir)),
+https://github.com/heydamir/unslop, CC BY 4.0.
