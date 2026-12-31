@@ -1,68 +1,65 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { cancelScan, getConfig, isTauri, runDoctor, runScan, saveConfig } from "./api";
-import { ageLabel, dateLabel, humanize, signedHumanize } from "./format";
+import { dateLabel, humanize } from "./format";
+import {
+  gb,
+  lastUsedPlain,
+  plainCategory,
+  plainEvidence,
+  plainKind,
+  plainReason,
+  signedGb,
+  VERDICT_PLAIN,
+} from "./plain";
 import type { Config, ConfigResponse, DoctorReport, Item, ScanResponse, Verdict } from "./types";
 
-type Screen = "yard" | "items" | "plan" | "settings";
-type SortKey = "allocated" | "apparent" | "reclaimable" | "age" | "path";
+// Round 3: simple first. The main audience is normal people who use AI
+// agents and whose disk filled up — not only developers. Plain words,
+// one big answer, three groups (Safe to clean / Check first / In use —
+// keep), technical detail behind a toggle that defaults off.
+
+type Screen = "home" | "items" | "plan" | "settings";
+type SortKey = "biggest" | "cleanable" | "oldest" | "name";
 type VerdictFilter = Verdict | "ALL";
 
 const VERDICTS: Verdict[] = ["REMOVE", "NEEDS-DECISION", "KEEP-ACTIVE"];
-const VERDICT_WORD: Record<Verdict, string> = {
-  REMOVE: "Remove",
-  "NEEDS-DECISION": "Needs decision",
-  "KEEP-ACTIVE": "Keep active",
-};
 const STAGES = [
-  ["loading-config", "Loading config"],
-  ["discovering", "Surveying roots, caches and Docker"],
-  ["planning", "Classifying and drafting the reclaim plan"],
-  ["recording-history", "Recording scan history"],
+  ["loading-config", "Getting ready"],
+  ["discovering", "Looking through your disk"],
+  ["planning", "Checking what is safe to clean"],
+  ["recording-history", "Saving this check for next time"],
 ] as const;
 
-function Stamp({ verdict }: { verdict: Verdict }) {
-  const cls = verdict === "REMOVE" ? "stamp remove" : verdict === "KEEP-ACTIVE" ? "stamp keep" : "stamp needs";
+function VerdictPill({ verdict }: { verdict: Verdict }) {
+  const cls = verdict === "REMOVE" ? "pill safe" : verdict === "KEEP-ACTIVE" ? "pill keep" : "pill check";
   return (
     <span className={cls}>
-      <span className="tick" aria-hidden="true" />
-      {verdict}
+      <span className="pill-dot" aria-hidden="true" />
+      {VERDICT_PLAIN[verdict].label}
     </span>
   );
 }
 
 function BrandMark() {
-  // The yard in miniature: three plots, one of them marked reclaimable.
   return (
-    <svg className="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
-      <rect x="1.5" y="1.5" width="27" height="27" fill="none" stroke="currentColor" strokeWidth="1.5" />
-      <path d="M1.5 12h16M17.5 1.5V12M10 12v16.5M10 20h18.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-      <rect x="19" y="3.5" width="7.5" height="6.5" fill="#f43f5e" />
+    <svg className="brand-mark" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+      <rect x="1.5" y="1.5" width="25" height="25" rx="6" fill="none" stroke="currentColor" strokeWidth="2" />
+      <path d="M1.5 11h25M14 11v15.5" fill="none" stroke="currentColor" strokeWidth="2" />
+      <rect x="16.5" y="4" width="7" height="4.5" rx="1" fill="#f43f5e" />
     </svg>
   );
 }
 
-function shortName(path: string): string {
-  const clean = path.replace(/…$/, "");
-  const parts = clean.split(/[\\/:]/).filter(Boolean);
-  const last = parts[parts.length - 1] ?? path;
-  if (last === "node_modules" && parts.length > 1) return `${parts[parts.length - 2]} node_modules`;
-  if (last === "target" && parts.length > 1) return `${parts[parts.length - 2]} target`;
-  if (last === ".next" && parts.length > 1) return `${parts[parts.length - 2]} .next`;
-  if (last === "store" && parts.length > 1) return `${parts[parts.length - 2]} store`;
-  if (last === "cache" && parts.length > 1) return `${parts[parts.length - 2].replace(/^\./, "")} cache`;
-  if (last.includes(":") && parts.length > 1) return `${parts[parts.length - 2]}:${last.split(":").pop()}`;
-  return last;
-}
-
 export default function App() {
-  const [screen, setScreen] = useState<Screen>("yard");
+  const [screen, setScreen] = useState<Screen>("home");
   const [scan, setScan] = useState<ScanResponse | null>(null);
   const [stage, setStage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Item | null>(null);
   const [includeDocker, setIncludeDocker] = useState(true);
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>("ALL");
+  const [technical, setTechnical] = useState(false);
 
   const doScan = useCallback(async () => {
     setError(null);
@@ -93,7 +90,6 @@ export default function App() {
   }, []);
 
   const scanning = stage !== null;
-  const openProof = (item: Item) => setSelected(item);
   const goItems = (filter: VerdictFilter) => {
     setVerdictFilter(filter);
     setScreen("items");
@@ -106,15 +102,15 @@ export default function App() {
           <BrandMark />
           <div className="brand-text">
             <span className="brand-name">Tidyard</span>
-            <span className="brand-tag">tidy your dev yard</span>
+            <span className="brand-tag">Free up space, safely</span>
           </div>
         </div>
         <nav className="tabs" aria-label="Screens">
           {(
             [
-              ["yard", "Yard"],
-              ["items", "Items"],
-              ["plan", "Reclaim plan"],
+              ["home", "Home"],
+              ["items", "Everything found"],
+              ["plan", "Cleanup plan"],
               ["settings", "Settings"],
             ] as [Screen, string][]
           ).map(([s, label]) => (
@@ -124,39 +120,47 @@ export default function App() {
           ))}
         </nav>
         <div className="topbar-actions">
-          <label className="docker-toggle">
+          <label className="tech-toggle" title="Show paths, exact sizes and technical names">
             <input
               type="checkbox"
-              checked={includeDocker}
-              onChange={(e) => setIncludeDocker(e.target.checked)}
+              checked={technical}
+              onChange={(e) => setTechnical(e.target.checked)}
             />
-            Docker
+            Technical details
           </label>
           {scanning ? (
             <button className="btn" onClick={() => void cancelScan()}>
-              Cancel scan
+              Stop checking
             </button>
           ) : (
             <button className="btn primary" onClick={() => void doScan()}>
-              Scan
+              Check my disk
             </button>
           )}
         </div>
-        {scanning && <div className="scan-progress" aria-hidden="true"><span /></div>}
+        {scanning && (
+          <div className="scan-progress" aria-hidden="true">
+            <span />
+          </div>
+        )}
       </header>
 
       {!isTauri && (
         <div className="demo-strip">
           <span className="dot" aria-hidden="true" />
-          Demo data, browser preview only — open the desktop app for a live scan of this machine
+          Demo data, browser preview only — open the desktop app to check this computer
         </div>
       )}
-      {error && <div className="banner error">{error}</div>}
+      {error && (
+        <div className="banner error">
+          Something went wrong while checking: {error}
+        </div>
+      )}
       {scan?.history_warning && <div className="banner warn">{scan.history_warning}</div>}
       {scan?.over_budget && (
         <div className="banner warn">
-          Reclaimable estimate {humanize(scan.plan.totals.est_bytes)} exceeds your budget{" "}
-          {scan.budget_bytes !== null ? humanize(scan.budget_bytes) : ""}.
+          The safe-to-clean amount ({gb(scan.plan.totals.est_bytes)}) is above the limit you set
+          in Settings{scan.budget_bytes !== null ? ` (${gb(scan.budget_bytes)})` : ""}.
         </div>
       )}
 
@@ -165,23 +169,37 @@ export default function App() {
         {!scan && !scanning && screen !== "settings" && (
           <EmptyState onScan={() => void doScan()} error={error} />
         )}
-        {scan && screen === "yard" && (
-          <Yard scan={scan} onProof={openProof} onVerdict={goItems} scanning={scanning} stage={stage} />
+        {scan && screen === "home" && (
+          <Home
+            scan={scan}
+            technical={technical}
+            scanning={scanning}
+            onProof={setSelected}
+            onGroup={goItems}
+            onPlan={() => setScreen("plan")}
+          />
         )}
         {scan && screen === "items" && (
           <Items
             items={scan.discovery.items}
+            technical={technical}
             selected={selected}
             onSelect={setSelected}
             verdictFilter={verdictFilter}
             setVerdictFilter={setVerdictFilter}
           />
         )}
-        {scan && screen === "plan" && <PlanView scan={scan} />}
-        {screen === "settings" && <Settings />}
+        {scan && screen === "plan" && <PlanView scan={scan} technical={technical} />}
+        {screen === "settings" && <Settings technical={technical} includeDocker={includeDocker} setIncludeDocker={setIncludeDocker} />}
       </main>
 
-      {selected && <ProofDrawer item={selected} onClose={() => setSelected(null)} />}
+      <footer className="app-foot">
+        Tidyard only looks — it deletes nothing. Anything it suggests, you approve first.
+      </footer>
+
+      {selected && (
+        <ProofDrawer item={selected} technical={technical} onClose={() => setSelected(null)} />
+      )}
     </div>
   );
 }
@@ -190,19 +208,21 @@ function ScanningState({ stage }: { stage: string | null }) {
   const activeIndex = STAGES.findIndex(([key]) => key === stage);
   return (
     <div className="state-screen">
-      <div className="state-plot" aria-hidden="true">
-        <span className="corner tl" /><span className="corner tr" />
-        <span className="corner bl" /><span className="corner br" />
-        <div className="state-title">Surveying the yard</div>
+      <div className="state-card">
+        <h1 className="state-title">Checking your disk</h1>
         <ol className="stage-list">
           {STAGES.map(([key, label], i) => (
             <li key={key} className={i < activeIndex ? "done" : i === activeIndex ? "active" : ""}>
-              <span className="stage-tick" aria-hidden="true" />
+              <span className="stage-tick" aria-hidden="true">
+                {i < activeIndex ? "✓" : ""}
+              </span>
               {label}
             </li>
           ))}
         </ol>
-        <p className="state-note">Read-only. Nothing is deleted, nothing leaves this machine.</p>
+        <p className="state-note">
+          This only reads. Nothing is deleted, and nothing leaves this computer.
+        </p>
       </div>
     </div>
   );
@@ -211,327 +231,212 @@ function ScanningState({ stage }: { stage: string | null }) {
 function EmptyState({ onScan, error }: { onScan: () => void; error: string | null }) {
   return (
     <div className="state-screen">
-      <div className="state-plot" aria-hidden="true">
-        <span className="corner tl" /><span className="corner tr" />
-        <span className="corner bl" /><span className="corner br" />
-        <div className="state-title">No survey yet</div>
+      <div className="state-card">
+        <h1 className="state-title">Let&apos;s see what&apos;s filling your disk</h1>
         <p className="state-note">
           {error
-            ? "The last scan did not finish. Run it again when the machine is ready."
-            : "One scan maps where the disk went — Docker, local CI, worktrees, caches — and stamps what is provably safe to reclaim."}
+            ? "The last check did not finish. Try again when the computer is ready."
+            : "AI tools, app builders and downloads leave a lot behind. Tidyard finds it, sorts it into “safe to clean”, “check first” and “in use”, and explains why — in plain words."}
         </p>
-        <button className="btn primary" onClick={onScan}>
-          Scan the yard
+        <button className="btn primary big" onClick={onScan}>
+          Check my disk
         </button>
+        <p className="state-note small">Tidyard only looks. It deletes nothing.</p>
       </div>
     </div>
   );
 }
 
-/* ---------- Yard map (proportional plot treemap) ---------- */
+/* ---------- Home ---------- */
 
-interface Rect { x: number; y: number; w: number; h: number }
-interface Placed<T> { value: T; rect: Rect }
-
-function squarify<T>(rows: { value: T; size: number }[], rect: Rect): Placed<T>[] {
-  const total = rows.reduce((s, r) => s + r.size, 0);
-  if (total <= 0 || rect.w <= 0 || rect.h <= 0) return [];
-  const scaled = rows
-    .filter((r) => r.size > 0)
-    .sort((a, b) => b.size - a.size)
-    .map((r) => ({ value: r.value, area: (r.size / total) * rect.w * rect.h }));
-  const placed: Placed<T>[] = [];
-  let { x, y, w, h } = rect;
-  let row: typeof scaled = [];
-
-  const worst = (areas: number[], side: number) => {
-    const sum = areas.reduce((s, a) => s + a, 0);
-    if (sum === 0 || side === 0) return Infinity;
-    return Math.max((side * side * Math.max(...areas)) / (sum * sum), (sum * sum) / (side * side * Math.min(...areas)));
-  };
-  const flush = () => {
-    const sum = row.reduce((s, r) => s + r.area, 0);
-    if (w >= h) {
-      const rowW = sum / h;
-      let cy = y;
-      for (const r of row) {
-        const rh = r.area / rowW;
-        placed.push({ value: r.value, rect: { x, y: cy, w: rowW, h: rh } });
-        cy += rh;
-      }
-      x += rowW;
-      w -= rowW;
-    } else {
-      const rowH = sum / w;
-      let cx = x;
-      for (const r of row) {
-        const rw = r.area / rowH;
-        placed.push({ value: r.value, rect: { x: cx, y, w: rw, h: rowH } });
-        cx += rw;
-      }
-      y += rowH;
-      h -= rowH;
-    }
-    row = [];
-  };
-
-  for (const item of scaled) {
-    const side = Math.min(w, h);
-    if (row.length === 0 || worst([...row.map((r) => r.area), item.area], side) <= worst(row.map((r) => r.area), side)) {
-      row.push(item);
-    } else {
-      flush();
-      row.push(item);
-    }
-  }
-  if (row.length > 0) flush();
-  return placed;
-}
-
-function YardMap({
-  items,
-  onProof,
-}: {
-  items: Item[];
-  onProof: (item: Item) => void;
-}) {
-  const [hovered, setHovered] = useState<Item | null>(null);
-  const counted = useMemo(
-    () => items.filter((i) => i.counts_toward_totals && i.allocated_bytes > 0),
-    [items],
-  );
-  const districts = useMemo(() => {
-    const byCategory = new Map<string, Item[]>();
-    for (const item of counted) {
-      const rows = byCategory.get(item.category) ?? [];
-      rows.push(item);
-      byCategory.set(item.category, rows);
-    }
-    return [...byCategory.entries()].map(([category, rows]) => ({
-      category,
-      label: rows[0].category_label,
-      rows,
-      size: rows.reduce((s, i) => s + i.allocated_bytes, 0),
-    }));
-  }, [counted]);
-
-  const W = 1000;
-  const H = 560;
-  const placedDistricts = squarify(
-    districts.map((d) => ({ value: d, size: d.size })),
-    { x: 0, y: 0, w: W, h: H },
-  );
-
-  return (
-    <div className="yard-map-wrap">
-      <div className="yard-map" role="group" aria-label="Yard map: every item is a plot sized by allocated bytes">
-        {placedDistricts.map(({ value: district, rect }) => {
-          const labelH = rect.h > 64 && rect.w > 120 ? 22 : 0;
-          const inner: Rect = {
-            x: rect.x + 3,
-            y: rect.y + 3 + labelH,
-            w: Math.max(0, rect.w - 6),
-            h: Math.max(0, rect.h - 6 - labelH),
-          };
-          const plots = squarify(
-            district.rows.map((i) => ({ value: i, size: i.allocated_bytes })),
-            inner,
-          );
-          return (
-            <div
-              key={district.category}
-              className="district"
-              style={{
-                left: `${(rect.x / W) * 100}%`,
-                top: `${(rect.y / H) * 100}%`,
-                width: `${(rect.w / W) * 100}%`,
-                height: `${(rect.h / H) * 100}%`,
-              }}
-            >
-              {labelH > 0 && (
-                <div className="district-label">
-                  <span>{district.label.replace("build output (dist/build)", "build output").replace("local CI (act) cache", "local CI cache")}</span>
-                  <span className="district-size">{humanize(district.size)}</span>
-                </div>
-              )}
-              {plots.map(({ value: item, rect: r }) => {
-                const showLabel = r.w > 92 && r.h > 40;
-                const showSize = r.w > 64 && r.h > 30;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`plot ${item.verdict === "REMOVE" ? "plot-remove" : item.verdict === "NEEDS-DECISION" ? "plot-needs" : "plot-keep"}${hovered?.id === item.id ? " hovered" : ""}`}
-                    style={{
-                      left: `${((r.x - rect.x) / rect.w) * 100}%`,
-                      top: `${((r.y - rect.y) / rect.h) * 100}%`,
-                      width: `${(r.w / rect.w) * 100}%`,
-                      height: `${(r.h / rect.h) * 100}%`,
-                    }}
-                    title={`${item.path_or_ref} — ${humanize(item.allocated_bytes)} allocated — ${item.verdict}`}
-                    onMouseEnter={() => setHovered(item)}
-                    onMouseLeave={() => setHovered(null)}
-                    onFocus={() => setHovered(item)}
-                    onBlur={() => setHovered(null)}
-                    onClick={() => onProof(item)}
-                  >
-                    {showLabel && <span className="plot-name">{shortName(item.path_or_ref)}</span>}
-                    {showSize && <span className="plot-size">{humanize(item.allocated_bytes)}</span>}
-                  </button>
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
-      <div className="map-readout" aria-live="polite">
-        {hovered ? (
-          <>
-            <Stamp verdict={hovered.verdict} />
-            <span className="mono readout-path">{hovered.path_or_ref}</span>
-            <span className="readout-size">
-              {humanize(hovered.allocated_bytes)} allocated
-              {hovered.reclaimable_bytes !== null &&
-                ` · ${humanize(hovered.reclaimable_bytes)} reclaimable est.`}
-            </span>
-            <span className="readout-hint">click for proof</span>
-          </>
-        ) : (
-          <span className="readout-idle">
-            Every plot is one item, sized by allocated bytes. Rose is provably reclaimable,
-            amber needs your decision, grey stays. Hover a plot, click for its proof.
-          </span>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* ---------- Yard (dashboard) ---------- */
-
-function Yard({
+function Home({
   scan,
-  onProof,
-  onVerdict,
+  technical,
   scanning,
-  stage,
+  onProof,
+  onGroup,
+  onPlan,
 }: {
   scan: ScanResponse;
-  onProof: (item: Item) => void;
-  onVerdict: (filter: VerdictFilter) => void;
+  technical: boolean;
   scanning: boolean;
-  stage: string | null;
+  onProof: (item: Item) => void;
+  onGroup: (filter: VerdictFilter) => void;
+  onPlan: () => void;
 }) {
   const { discovery, plan, disk, report } = scan;
   const diff = report?.diff ?? null;
-  const verdictTotals = VERDICTS.map((verdict) => {
+
+  const groups = VERDICTS.map((verdict) => {
     const rows = discovery.items.filter((i) => i.verdict === verdict && i.counts_toward_totals);
     return {
       verdict,
       count: rows.length,
-      bytes: rows.reduce((s, i) => s + i.allocated_bytes, 0),
+      bytes:
+        verdict === "REMOVE"
+          ? rows.reduce((s, i) => s + (i.reclaimable_bytes ?? 0), 0)
+          : rows.reduce((s, i) => s + i.allocated_bytes, 0),
+      allocated: rows.reduce((s, i) => s + i.allocated_bytes, 0),
     };
   });
-  const topOffenders = [...discovery.items]
+  const safeBytes = plan.totals.est_bytes;
+  const accounted = discovery.totals.allocated_bytes;
+
+  const freePct = disk && disk.total_bytes > 0 ? disk.available_bytes / disk.total_bytes : null;
+  const headline =
+    freePct === null
+      ? "Here is what Tidyard found"
+      : freePct < 0.08
+        ? "Your disk is almost full"
+        : freePct < 0.2
+          ? "Your disk is getting full"
+          : "Your disk has room — here is what is using it";
+
+  const categories = [...discovery.category_totals]
+    .filter((c) => c.allocated_bytes > 0)
+    .sort((a, b) => b.allocated_bytes - a.allocated_bytes)
+    .slice(0, 7);
+  const maxCat = Math.max(1, ...categories.map((c) => c.allocated_bytes));
+
+  const biggest = [...discovery.items]
     .filter((i) => i.counts_toward_totals)
     .sort((a, b) => b.allocated_bytes - a.allocated_bytes)
-    .slice(0, 6);
-  const maxCat = Math.max(1, ...discovery.category_totals.map((c) => c.allocated_bytes));
+    .slice(0, 5);
 
   return (
-    <div className="screen yard-screen">
-      <div className="yard-head">
-        <h1 className="headline">
-          {humanize(discovery.totals.allocated_bytes)} accounted.{" "}
-          <span className="headline-reclaim">{humanize(plan.totals.est_bytes)} provably reclaimable.</span>
-        </h1>
-        <div className="head-figures">
-          <div className="head-figure">
-            <span className="figure-label">Free on {disk ? disk.path : "disk"}</span>
-            <span className="figure-value">{disk ? humanize(disk.available_bytes) : "—"}</span>
-            <span className="figure-sub">{disk ? `of ${humanize(disk.total_bytes)}` : "not available here"}</span>
-          </div>
-          <div className="head-figure">
-            <span className="figure-label">Growth since last scan</span>
-            <span className="figure-value">{diff ? signedHumanize(diff.delta_allocated_bytes) : "—"}</span>
-            <span className="figure-sub">{report ? `${report.scan_count} scans recorded` : "history unavailable"}</span>
-          </div>
-          <div className="head-figure">
-            <span className="figure-label">Apparent vs allocated</span>
-            <span className="figure-value">{humanize(discovery.totals.apparent_bytes)}</span>
-            <span className="figure-sub">hardlinks counted per link, like Explorer</span>
-          </div>
-        </div>
-      </div>
+    <div className="screen home">
+      <h1 className="headline">{headline}</h1>
+      <p className="headline-sub">
+        Tidyard checked {discovery.totals.items} things
+        {disk && (
+          <>
+            {" "}
+            · {gb(disk.available_bytes)} free of {gb(disk.total_bytes)}
+          </>
+        )}
+        {diff && diff.delta_allocated_bytes !== 0 && (
+          <> · {signedGb(diff.delta_allocated_bytes)} since the last check</>
+        )}
+        {scanning && <> · checking again now…</>}
+      </p>
 
-      <div className="verdict-strip" role="group" aria-label="Filter items by verdict">
-        {verdictTotals.map(({ verdict, count, bytes }) => (
-          <button key={verdict} type="button" className="verdict-chip" onClick={() => onVerdict(verdict)}>
-            <Stamp verdict={verdict} />
-            <span className="chip-count">{count} items</span>
-            <span className="chip-bytes">{humanize(bytes)}</span>
+      <section className="safe-card" aria-label="Safe to clean">
+        <div className="safe-main">
+          <span className="safe-label">Can be safely cleaned</span>
+          <span className="safe-number">{gb(safeBytes)}</span>
+          <span className="safe-sub">
+            {plan.totals.actions} things, checked one by one. Nothing is deleted yet — you
+            approve first, always.
+          </span>
+        </div>
+        <button className="btn primary big" onClick={onPlan}>
+          See what can be cleaned
+        </button>
+      </section>
+
+      <div className="group-row" role="group" aria-label="Results by group">
+        {groups.map(({ verdict, count, bytes }) => (
+          <button
+            key={verdict}
+            type="button"
+            className={`group-card g-${verdict === "REMOVE" ? "safe" : verdict === "KEEP-ACTIVE" ? "keep" : "check"}`}
+            onClick={() => onGroup(verdict)}
+          >
+            <span className="group-head">
+              <VerdictPill verdict={verdict} />
+              <span className="group-size">{gb(bytes)}</span>
+            </span>
+            <span className="group-count">
+              {count} {count === 1 ? "thing" : "things"}
+            </span>
+            <span className="group-blurb">{VERDICT_PLAIN[verdict].blurb}</span>
+            <span className="group-link">See them →</span>
           </button>
         ))}
-        <span className="strip-note">
-          {scanning ? `Rescanning — ${stage}` : `${discovery.totals.items} items surveyed · dry-run, nothing deleted`}
-        </span>
       </div>
 
-      <div className="yard-grid">
-        <YardMap items={discovery.items} onProof={onProof} />
-        <aside className="yard-rail">
-          <section>
-            <h2>Top offenders</h2>
-            <ol className="offenders">
-              {topOffenders.map((item) => (
+      <div className="home-grid">
+        <section className="panel">
+          <h2>What&apos;s taking the space</h2>
+          <div className="share-bar" aria-hidden="true">
+            {groups.map(({ verdict, allocated }) => (
+              <span
+                key={verdict}
+                className={`share-seg s-${verdict === "REMOVE" ? "safe" : verdict === "KEEP-ACTIVE" ? "keep" : "check"}`}
+                style={{ width: `${accounted ? (allocated / accounted) * 100 : 0}%` }}
+              />
+            ))}
+          </div>
+          <div className="share-legend">
+            {groups.map(({ verdict, allocated }) => (
+              <span key={verdict}>
+                <span
+                  className={`legend-dot s-${verdict === "REMOVE" ? "safe" : verdict === "KEEP-ACTIVE" ? "keep" : "check"}`}
+                  aria-hidden="true"
+                />
+                {VERDICT_PLAIN[verdict].label} {gb(allocated)} on disk
+              </span>
+            ))}
+          </div>
+          <div className="cat-list">
+            {categories.map((c) => (
+              <div className="cat-row" key={c.category}>
+                <span className="cat-name">
+                  {plainCategory(c.category, c.label)}
+                  {technical && <span className="tech-name">{c.label}</span>}
+                </span>
+                <span className="cat-track" aria-hidden="true">
+                  <span
+                    className="cat-fill"
+                    style={{ width: `${Math.max(2, (c.allocated_bytes / maxCat) * 100)}%` }}
+                  />
+                  {c.reclaimable_bytes > 0 && (
+                    <span
+                      className="cat-safe"
+                      style={{ width: `${Math.max(2, (c.reclaimable_bytes / maxCat) * 100)}%` }}
+                    />
+                  )}
+                </span>
+                <span className="cat-size">
+                  {gb(c.allocated_bytes)}
+                  {c.reclaimable_bytes > 0 && (
+                    <span className="safe-text"> · {gb(c.reclaimable_bytes)} safe</span>
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+          <p className="panel-note">
+            Pink part of each bar = safe to clean. Sizes are what is really on the disk
+            {technical && <> ({humanize(accounted)} allocated, {humanize(discovery.totals.apparent_bytes)} apparent)</>}.
+          </p>
+        </section>
+
+        <section className="panel">
+          <h2>Biggest things found</h2>
+          <ol className="big-list">
+            {biggest.map((item) => {
+              const kind = plainKind(item);
+              return (
                 <li key={item.id}>
-                  <button type="button" className="offender" onClick={() => onProof(item)}>
-                    <span className={`plot-swatch ${item.verdict === "REMOVE" ? "sw-remove" : item.verdict === "NEEDS-DECISION" ? "sw-needs" : "sw-keep"}`} aria-hidden="true" />
-                    <span className="offender-name">
-                      {shortName(item.path_or_ref)}
-                      <span className="offender-cat">{item.category_label}</span>
+                  <button type="button" className="big-row" onClick={() => onProof(item)}>
+                    <span className="big-main">
+                      <span className="big-name">{kind.name}</span>
+                      <span className="big-explain">{kind.explain}</span>
                     </span>
-                    <span className="offender-size">{humanize(item.allocated_bytes)}</span>
+                    <span className="big-side">
+                      <span className="big-size">{gb(item.allocated_bytes)}</span>
+                      <VerdictPill verdict={item.verdict} />
+                    </span>
                   </button>
                 </li>
-              ))}
-            </ol>
-          </section>
-          {diff && diff.top_movers.length > 0 && (
-            <section>
-              <h2>Growing fastest</h2>
-              <ul className="movers">
-                {diff.top_movers.map((m) => (
-                  <li key={m.item_id}>
-                    <span className="mover-name mono" title={m.path_or_ref}>{shortName(m.path_or_ref)}</span>
-                    <span className="mover-delta">{signedHumanize(m.delta_allocated_bytes)}</span>
-                    <span className="mover-cat">{m.category_label} · since last scan</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          <section>
-            <h2>By category</h2>
-            <div className="bars">
-              {discovery.category_totals.map((c) => (
-                <div className="bar-row" key={c.category}>
-                  <span className="bar-label">{c.label}</span>
-                  <span className="bar-track">
-                    <span className="bar-fill" style={{ width: `${Math.max(1.5, (c.allocated_bytes / maxCat) * 100)}%` }} />
-                    {c.reclaimable_bytes > 0 && (
-                      <span className="bar-reclaim" style={{ width: `${Math.max(1.5, (c.reclaimable_bytes / maxCat) * 100)}%` }} />
-                    )}
-                  </span>
-                  <span className="bar-value">
-                    {humanize(c.allocated_bytes)}
-                    {c.reclaimable_bytes > 0 && <span className="reclaimable"> · {humanize(c.reclaimable_bytes)} reclaimable</span>}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-        </aside>
+              );
+            })}
+          </ol>
+          <button type="button" className="btn quiet" onClick={() => onGroup("ALL")}>
+            See everything found →
+          </button>
+        </section>
       </div>
 
       {(discovery.errors.length > 0 || discovery.notes.length > 0) && (
@@ -542,32 +447,33 @@ function Yard({
         </div>
       )}
       <div className="foot-note">
-        Roots: {discovery.roots_scanned.join(", ") || "known locations only"} · surveyed in{" "}
-        {(discovery.elapsed_ms / 1000).toFixed(1)} s
-        {report?.latest && <> · last scan {dateLabel(report.latest.finished_at_unix)}</>} · read-only,
-        Tidyard deletes nothing
+        Checked {discovery.roots_scanned.join(", ") || "the usual places AI tools and apps use"} in{" "}
+        {(discovery.elapsed_ms / 1000).toFixed(0)} seconds
+        {report?.latest && <> · last check {dateLabel(report.latest.finished_at_unix)}</>}
       </div>
     </div>
   );
 }
 
-/* ---------- Items ---------- */
+/* ---------- Everything found ---------- */
 
 function Items({
   items,
+  technical,
   selected,
   onSelect,
   verdictFilter,
   setVerdictFilter,
 }: {
   items: Item[];
+  technical: boolean;
   selected: Item | null;
   onSelect: (item: Item | null) => void;
   verdictFilter: VerdictFilter;
   setVerdictFilter: (f: VerdictFilter) => void;
 }) {
   const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<SortKey>("allocated");
+  const [sort, setSort] = useState<SortKey>("biggest");
   const [focusIndex, setFocusIndex] = useState(0);
 
   const filtered = useMemo(() => {
@@ -575,19 +481,21 @@ function Items({
     const rows = items.filter((i) => {
       if (verdictFilter !== "ALL" && i.verdict !== verdictFilter) return false;
       if (!q) return true;
+      const kind = plainKind(i);
       return (
+        kind.name.toLowerCase().includes(q) ||
+        kind.explain.toLowerCase().includes(q) ||
+        kind.tech.toLowerCase().includes(q) ||
         i.path_or_ref.toLowerCase().includes(q) ||
-        i.category_label.toLowerCase().includes(q) ||
         (i.project ?? "").toLowerCase().includes(q) ||
         (i.agent ?? "").toLowerCase().includes(q)
       );
     });
     const by: Record<SortKey, (a: Item, b: Item) => number> = {
-      allocated: (a, b) => b.allocated_bytes - a.allocated_bytes,
-      apparent: (a, b) => b.apparent_bytes - a.apparent_bytes,
-      reclaimable: (a, b) => (b.reclaimable_bytes ?? 0) - (a.reclaimable_bytes ?? 0),
-      age: (a, b) => (a.last_used_at_unix ?? 0) - (b.last_used_at_unix ?? 0),
-      path: (a, b) => a.path_or_ref.localeCompare(b.path_or_ref),
+      biggest: (a, b) => b.allocated_bytes - a.allocated_bytes,
+      cleanable: (a, b) => (b.reclaimable_bytes ?? 0) - (a.reclaimable_bytes ?? 0),
+      oldest: (a, b) => (a.last_used_at_unix ?? 0) - (b.last_used_at_unix ?? 0),
+      name: (a, b) => plainKind(a).name.localeCompare(plainKind(b).name),
     };
     return [...rows].sort(by[sort]);
   }, [items, query, verdictFilter, sort]);
@@ -598,8 +506,8 @@ function Items({
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 44,
-    overscan: 12,
+    estimateSize: () => 72,
+    overscan: 10,
   });
 
   useEffect(() => {
@@ -624,226 +532,310 @@ function Items({
     return () => window.removeEventListener("keydown", onKey);
   }, [filtered, focusIndex, onSelect, virtualizer]);
 
-  const chip = (filter: VerdictFilter, label: React.ReactNode) => {
+  const chip = (filter: VerdictFilter) => {
     const rows = filter === "ALL" ? items : items.filter((i) => i.verdict === filter);
-    const bytes = rows.filter((i) => i.counts_toward_totals).reduce((s, i) => s + i.allocated_bytes, 0);
+    const bytes = rows
+      .filter((i) => i.counts_toward_totals)
+      .reduce((s, i) => s + i.allocated_bytes, 0);
     return (
       <button
         key={filter}
         type="button"
-        className={verdictFilter === filter ? "verdict-chip active" : "verdict-chip"}
+        className={verdictFilter === filter ? "chip active" : "chip"}
         onClick={() => setVerdictFilter(filter)}
         aria-pressed={verdictFilter === filter}
       >
-        {label}
-        <span className="chip-count">{rows.length}</span>
-        <span className="chip-bytes">{humanize(bytes)}</span>
+        {filter === "ALL" ? "Everything" : VERDICT_PLAIN[filter].label}
+        <span className="chip-meta">
+          {rows.length} · {gb(bytes)}
+        </span>
       </button>
     );
   };
 
   return (
     <div className="screen">
-      <h1 className="page-title">Items</h1>
+      <h1 className="page-title">Everything found</h1>
       <p className="page-sub">
-        Every surveyed item with its verdict. Arrow keys move, Enter opens the proof, Esc closes it.
+        Tap anything to see why Tidyard put it in its group. Nothing here is deleted.
       </p>
       <div className="toolbar">
         <div className="chip-row">
-          {chip("ALL", <span className="chip-all">All verdicts</span>)}
-          {VERDICTS.map((v) => chip(v, <Stamp key={v} verdict={v} />))}
+          {chip("ALL")}
+          {VERDICTS.map((v) => chip(v))}
         </div>
         <input
           className="search"
-          placeholder="Search path, project, agent"
+          placeholder="Search, e.g. Codex, build, project name"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search items"
+          aria-label="Search"
         />
-        <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)} aria-label="Sort items">
-          <option value="allocated">Largest allocated</option>
-          <option value="apparent">Largest apparent</option>
-          <option value="reclaimable">Largest reclaimable</option>
-          <option value="age">Oldest first</option>
-          <option value="path">Path A–Z</option>
+        <select value={sort} onChange={(e) => setSort(e.target.value as SortKey)} aria-label="Sort">
+          <option value="biggest">Biggest first</option>
+          <option value="cleanable">Most can be cleaned</option>
+          <option value="oldest">Oldest first</option>
+          <option value="name">Name A–Z</option>
         </select>
-        <span className="count">{filtered.length} of {items.length}</span>
+        <span className="count">
+          {filtered.length} of {items.length}
+        </span>
       </div>
 
-      <div className="table-shell">
-        <div className="thead" aria-hidden="true">
-          <span className="col-path">Path / ref</span>
-          <span className="col-cat">Category</span>
-          <span className="col-num">Allocated</span>
-          <span className="col-num">Reclaimable est.</span>
-          <span className="col-age">Last used</span>
-          <span className="col-verdict">Verdict</span>
-        </div>
-        <div className="tbody" ref={parentRef} role="listbox" aria-label="Items">
+      <div className="list-shell">
+        <div className="list-body" ref={parentRef} role="listbox" aria-label="Everything found">
           <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
             {virtualizer.getVirtualItems().map((row) => {
               const item = filtered[row.index];
+              const kind = plainKind(item);
               const isSelected = selected?.id === item.id;
               const isFocused = focusIndex === row.index;
               return (
-                <div
+                <button
                   key={item.id}
+                  type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`trow${isSelected ? " selected" : ""}${isFocused ? " focused" : ""}`}
+                  className={`item-row${isSelected ? " selected" : ""}${isFocused ? " focused" : ""}`}
                   style={{ transform: `translateY(${row.start}px)` }}
                   onClick={() => {
                     setFocusIndex(row.index);
                     onSelect(item);
                   }}
                 >
-                  <span className="col-path mono" title={item.path_or_ref}>
-                    {item.path_or_ref}
-                    {!item.counts_toward_totals && <span className="container-tag"> container</span>}
+                  <span className="item-main">
+                    <span className="item-name">{kind.name}</span>
+                    <span className="item-explain">
+                      {kind.explain} · {lastUsedPlain(item.last_used_at_unix)}
+                      {technical && <span className="tech-name"> {kind.tech}</span>}
+                    </span>
                   </span>
-                  <span className="col-cat">{item.category_label}</span>
-                  <span className="col-num">{humanize(item.allocated_bytes)}</span>
-                  <span className={`col-num${item.reclaimable_bytes ? " reclaimable" : ""}`}>
-                    {item.reclaimable_bytes !== null ? humanize(item.reclaimable_bytes) : "—"}
+                  <span className="item-side">
+                    <span className="item-size">{gb(item.allocated_bytes)}</span>
+                    {item.reclaimable_bytes !== null && item.reclaimable_bytes > 0 && (
+                      <span className="item-safe">{gb(item.reclaimable_bytes)} can go</span>
+                    )}
                   </span>
-                  <span className="col-age">{ageLabel(item.last_used_at_unix)}</span>
-                  <span className="col-verdict"><Stamp verdict={item.verdict} /></span>
-                </div>
+                  <VerdictPill verdict={item.verdict} />
+                  <span className="chevron" aria-hidden="true">
+                    ›
+                  </span>
+                </button>
               );
             })}
           </div>
           {filtered.length === 0 && (
             <div className="empty">
-              No items match. Clear the search or pick another verdict — nothing is hidden, the
-              filter is just narrow.
+              Nothing matches that search. Try a shorter word, or tap “Everything” above.
             </div>
           )}
         </div>
       </div>
-      <div className="foot-note">Reclaimable is always an estimate. Unknown is never REMOVE.</div>
+      <div className="foot-note">
+        “Can go” is an estimate. If Tidyard is not sure, it says “Check first” — never “Safe”.
+      </div>
     </div>
   );
 }
 
-/* ---------- Proof drawer (overlay — never squeezes the table) ---------- */
+/* ---------- Why drawer (overlay — never squeezes the list) ---------- */
 
-function ProofDrawer({ item, onClose }: { item: Item; onClose: () => void }) {
+function ProofDrawer({
+  item,
+  technical,
+  onClose,
+}: {
+  item: Item;
+  technical: boolean;
+  onClose: () => void;
+}) {
+  const [showTech, setShowTech] = useState(technical);
+  useEffect(() => setShowTech(technical), [technical, item.id]);
+  const kind = plainKind(item);
+  const title =
+    item.verdict === "REMOVE"
+      ? "Why is this safe to clean?"
+      : item.verdict === "NEEDS-DECISION"
+        ? "Why check first?"
+        : "Why keep this?";
+
   return (
     <>
       <div className="drawer-scrim" onClick={onClose} aria-hidden="true" />
-      <aside className="drawer" aria-label={`Proof for ${item.path_or_ref}`}>
+      <aside className="drawer" aria-label={`${title} ${kind.name}`}>
         <div className="drawer-head">
-          <span className="drawer-kicker">Proof of verdict</span>
-          <button className="btn quiet" onClick={onClose} aria-label="Close proof panel">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+          <VerdictPill verdict={item.verdict} />
+          <button className="btn quiet" onClick={onClose} aria-label="Close">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
               <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
             </svg>
           </button>
         </div>
-        <div className={`drawer-stamp ${item.verdict === "REMOVE" ? "ds-remove" : item.verdict === "NEEDS-DECISION" ? "ds-needs" : "ds-keep"}`}>
-          {item.verdict}
+        <h2 className="drawer-title">{kind.name}</h2>
+        <p className="drawer-explain">{kind.explain}</p>
+        <div className="drawer-size">
+          <span className="drawer-size-num">{gb(item.allocated_bytes)}</span>
+          <span className="drawer-size-sub">
+            on your disk · {lastUsedPlain(item.last_used_at_unix)}
+            {item.reclaimable_bytes !== null && item.reclaimable_bytes > 0 && (
+              <> · about {gb(item.reclaimable_bytes)} would come back</>
+            )}
+          </span>
         </div>
-        <h2 className="mono drawer-path">{item.path_or_ref}</h2>
-        <div className="drawer-meta">
-          <span>{item.category_label}</span>
-          {item.project && <span>project {item.project}</span>}
-          {item.agent && <span>agent {item.agent}</span>}
-          {!item.counts_toward_totals && <span>container — excluded from totals</span>}
-        </div>
-        <table className="ledger">
-          <tbody>
-            <tr><td className="row-label">Allocated on disk</td><td className="num">{humanize(item.allocated_bytes)}</td></tr>
-            <tr><td className="row-label">Apparent size</td><td className="num">{humanize(item.apparent_bytes)}</td></tr>
-            <tr>
-              <td className="row-label">Reclaimable (estimate)</td>
-              <td className={`num${item.reclaimable_bytes ? " reclaimable" : ""}`}>
-                {item.reclaimable_bytes !== null ? humanize(item.reclaimable_bytes) : "—"}
-              </td>
-            </tr>
-            <tr><td className="row-label">Last used</td><td className="num">{ageLabel(item.last_used_at_unix)}</td></tr>
-          </tbody>
-        </table>
-        <h3>Why {VERDICT_WORD[item.verdict].toLowerCase()}</h3>
-        {item.reasons.length === 0 && <p className="muted">No reasons recorded.</p>}
-        <ul className="reasons">
-          {item.reasons.map((r) => (
-            <li key={r}>{r}</li>
+
+        <h3>{title}</h3>
+        <ul className="why-list">
+          {[...new Set(item.reasons.map((r) => plainReason(r, item)))].map((line) => (
+            <li key={line}>{line}</li>
           ))}
-        </ul>
-        <h3>Evidence, check by check</h3>
-        {item.evidence.length === 0 && <p className="muted">No evidence recorded.</p>}
-        <table className="ledger">
-          <tbody>
-            {item.evidence.map((e, idx) => (
-              <tr key={`${e.name}-${idx}`}>
-                <td className="ev-cell">
-                  <span className={`ev-status ev-${e.status}`}>{e.status}</span>
-                </td>
-                <td>
-                  <div className="ev-name">{e.name}</div>
-                  <div className="ev-detail">{e.detail}</div>
-                </td>
-              </tr>
+          {item.evidence
+            .filter((e) => !e.name.toLowerCase().includes("process"))
+            .map((e, idx) => (
+              <li key={`${e.name}-${idx}`} className={e.status === "pass" ? "why-ok" : "why-warn"}>
+                {plainEvidence(e.name, e.status, e.detail)}
+              </li>
             ))}
-          </tbody>
-        </table>
+          {item.reasons.length === 0 && item.evidence.length === 0 && (
+            <li>No checks recorded for this one.</li>
+          )}
+        </ul>
         <p className="drawer-foot">
-          A REMOVE stamp means every check passed. One unknown check and the stamp would read
-          NEEDS-DECISION instead.
+          {item.verdict === "REMOVE"
+            ? "Every check passed. If even one check were unsure, this would say “Check first” instead."
+            : item.verdict === "NEEDS-DECISION"
+              ? "Tidyard could not prove this is safe, so it asks you. Nothing happens without your decision."
+              : "Tidyard leaves this alone. Cleaning it could break an app or lose work."}
         </p>
+
+        <button
+          type="button"
+          className="btn quiet tech-expander"
+          onClick={() => setShowTech((v) => !v)}
+          aria-expanded={showTech}
+        >
+          {showTech ? "Hide technical details" : "Show technical details"}
+        </button>
+        {showTech && (
+          <div className="tech-box">
+            <table className="ledger">
+              <tbody>
+                <tr>
+                  <td className="row-label">Technical name</td>
+                  <td>{kind.tech}</td>
+                </tr>
+                <tr>
+                  <td className="row-label">Path / reference</td>
+                  <td className="mono break">{item.path_or_ref}</td>
+                </tr>
+                <tr>
+                  <td className="row-label">Verdict code</td>
+                  <td className="mono">{item.verdict}</td>
+                </tr>
+                <tr>
+                  <td className="row-label">Allocated / apparent</td>
+                  <td>
+                    {humanize(item.allocated_bytes)} / {humanize(item.apparent_bytes)}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="row-label">Reclaimable estimate</td>
+                  <td>
+                    {item.reclaimable_bytes !== null ? humanize(item.reclaimable_bytes) : "—"}
+                  </td>
+                </tr>
+                {item.project && (
+                  <tr>
+                    <td className="row-label">Project</td>
+                    <td>{item.project}</td>
+                  </tr>
+                )}
+                {item.agent && (
+                  <tr>
+                    <td className="row-label">Agent</td>
+                    <td>{item.agent}</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+            <h4>Checks, exactly as recorded</h4>
+            <table className="ledger">
+              <tbody>
+                {item.evidence.map((e, idx) => (
+                  <tr key={`${e.name}-${idx}`}>
+                    <td className="ev-cell">
+                      <span className={`ev-status ev-${e.status}`}>{e.status}</span>
+                    </td>
+                    <td>
+                      <div className="ev-name mono">{e.name}</div>
+                      <div className="ev-detail">{e.detail}</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <h4>Reasons, exactly as recorded</h4>
+            <ul className="reasons">
+              {item.reasons.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          </div>
+        )}
       </aside>
     </>
   );
 }
 
-/* ---------- Reclaim plan ---------- */
+/* ---------- Cleanup plan ---------- */
 
-function PlanView({ scan }: { scan: ScanResponse }) {
+function PlanView({ scan, technical }: { scan: ScanResponse; technical: boolean }) {
   const { plan } = scan;
+  const [showTech, setShowTech] = useState(technical);
+  useEffect(() => setShowTech(technical), [technical]);
+
   const groups = useMemo(() => {
-    const out: { label: string; actions: typeof plan.actions; subtotal: number }[] = [];
+    const byLabel = new Map<string, typeof plan.actions>();
     for (const action of plan.actions) {
-      const last = out[out.length - 1];
-      if (last && last.label === action.category_label) {
-        last.actions.push(action);
-        last.subtotal += action.est_bytes;
-      } else {
-        out.push({ label: action.category_label, actions: [action], subtotal: action.est_bytes });
-      }
+      const plain = plainCategory(action.category, action.category_label);
+      const rows = byLabel.get(plain) ?? [];
+      rows.push(action);
+      byLabel.set(plain, rows);
     }
-    let running = 0;
-    return out.map((g) => ({ ...g, running: (running += g.subtotal) }));
+    return [...byLabel.entries()].map(([label, actions]) => ({
+      label,
+      actions,
+      subtotal: actions.reduce((s, a) => s + a.est_bytes, 0),
+    }));
   }, [plan.actions]);
+
+  const itemById = useMemo(
+    () => new Map(scan.discovery.items.map((i) => [i.id, i])),
+    [scan.discovery.items],
+  );
 
   return (
     <div className="screen">
-      <h1 className="page-title">Reclaim plan</h1>
+      <h1 className="page-title">Here&apos;s what would be cleaned</h1>
       <p className="page-sub">
-        Dry run — v0.1 deletes nothing. This is the exact list v0.2 would execute, safest first,
-        each action re-checked against fresh proof before it runs.
+        Nothing is deleted yet. This version of Tidyard deletes nothing at all — it shows you the
+        list first, so you can decide with proof.
       </p>
-      <div className="plan-summary">
-        <div className="plan-total-block">
-          <span className="figure-label">Estimated reclaimable</span>
-          <span className="plan-total">{humanize(plan.totals.est_bytes)}</span>
-          <span className="figure-sub">
-            {plan.totals.actions} actions
-            {plan.totals.covered_items > 0 &&
-              ` · ${plan.totals.covered_items} covered items not double-counted`}
+
+      <section className="safe-card">
+        <div className="safe-main">
+          <span className="safe-label">You would get back about</span>
+          <span className="safe-number">{gb(plan.totals.est_bytes)}</span>
+          <span className="safe-sub">
+            from {plan.totals.actions} things, safest first. “Check first” and “In use” things are
+            never on this list.
           </span>
         </div>
-        <ol className="safest-steps">
-          <li><strong>1</strong> Package and CI caches — re-fetchable</li>
-          <li><strong>2</strong> Regenerable build dirs — quarantine move, restore window</li>
-          <li><strong>3</strong> Docker build cache — one prune call, unshared only</li>
-          <li><strong>4</strong> Worktrees last — git removes them, never --force</li>
-        </ol>
-      </div>
+      </section>
 
       {plan.actions.length === 0 && (
         <div className="empty">
-          No REMOVE items. Nothing is provably safe to reclaim right now — that is the system
-          working, not an empty result.
+          Nothing is proven safe to clean right now. That means Tidyard is being careful, not that
+          it found nothing.
         </div>
       )}
 
@@ -852,51 +844,71 @@ function PlanView({ scan }: { scan: ScanResponse }) {
           <header className="plan-group-head">
             <h2>{group.label}</h2>
             <span className="group-meta">
-              {group.actions.length} actions · {humanize(group.subtotal)} est. · running total{" "}
-              <span className="reclaimable">{humanize(group.running)}</span>
+              {group.actions.length} {group.actions.length === 1 ? "thing" : "things"} ·{" "}
+              {gb(group.subtotal)}
             </span>
           </header>
-          <div className="running-track" aria-hidden="true">
-            <span style={{ width: `${plan.totals.est_bytes ? (group.running / plan.totals.est_bytes) * 100 : 0}%` }} />
-          </div>
           <ol className="actions">
-            {group.actions.map((a) => (
-              <li key={a.item_id} className="action">
-                <span className="action-order mono">{a.order}</span>
-                <div className="action-body">
-                  <div className="action-head">
-                    <span className="mono action-path" title={a.path_or_ref}>{a.path_or_ref}</span>
-                    <span className="action-est">{humanize(a.est_bytes)} est.</span>
+            {group.actions.map((a) => {
+              const item = itemById.get(a.item_id);
+              const kind = item ? plainKind(item) : null;
+              return (
+                <li key={a.item_id} className="action">
+                  <span className="action-check" aria-hidden="true">
+                    ✓
+                  </span>
+                  <div className="action-body">
+                    <div className="action-head">
+                      <span className="action-name">{kind ? kind.name : a.path_or_ref}</span>
+                      <span className="action-est">{gb(a.est_bytes)}</span>
+                    </div>
+                    <div className="action-meta">
+                      {a.reasons.map((r) => plainReason(r, item)).join(" · ")}
+                    </div>
+                    {showTech && <code className="command">would run: {a.command}</code>}
                   </div>
-                  <div className="action-meta">
-                    {a.project && <>{a.project} · </>}
-                    {a.reasons.join("; ")}
-                  </div>
-                  <code className="command">would run: {a.command}</code>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ol>
         </section>
       ))}
 
-      <h2 className="caveats-title">Caveats</h2>
-      <ul className="notes">
-        {plan.caveats.map((c) => (
-          <li key={c}>{c}</li>
-        ))}
-      </ul>
+      <button
+        type="button"
+        className="btn quiet tech-expander"
+        onClick={() => setShowTech((v) => !v)}
+        aria-expanded={showTech}
+      >
+        {showTech ? "Hide technical details" : "Show technical details"}
+      </button>
+      {showTech && (
+        <div className="tech-box">
+          <h4>Good to know</h4>
+          <ul className="notes">
+            {plan.caveats.map((c) => (
+              <li key={c}>{c}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {!showTech && (
+        <p className="panel-note">
+          Sizes are honest estimates — the exact space back can differ a little. Saved app data
+          and your AI history are never on this list.
+        </p>
+      )}
     </div>
   );
 }
 
 /* ---------- Settings ---------- */
 
-function Settings() {
+function Settings({ technical, includeDocker, setIncludeDocker }: { technical: boolean; includeDocker: boolean; setIncludeDocker: (v: boolean) => void }) {
   const [loaded, setLoaded] = useState<ConfigResponse | null>(null);
   const [config, setConfig] = useState<Config | null>(null);
   const [rootsText, setRootsText] = useState("");
-  const [budgetGiB, setBudgetGiB] = useState("");
+  const [budgetGb, setBudgetGb] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
   const doctorRef = useRef<HTMLDivElement>(null);
@@ -907,9 +919,9 @@ function Settings() {
         setLoaded(r);
         setConfig(r.config);
         setRootsText(r.config.roots.join("\n"));
-        setBudgetGiB(
+        setBudgetGb(
           r.config.reclaimable_budget_bytes !== null
-            ? String(r.config.reclaimable_budget_bytes / 1024 ** 3)
+            ? String(Math.round((r.config.reclaimable_budget_bytes / 1e9) * 10) / 10)
             : "",
         );
       })
@@ -928,71 +940,96 @@ function Settings() {
     setConfig({ ...config, categories: { ...config.categories, [key]: !config.categories[key] } });
 
   const save = async () => {
-    const budget = budgetGiB.trim() === "" ? null : Math.round(parseFloat(budgetGiB) * 1024 ** 3);
+    const budget = budgetGb.trim() === "" ? null : Math.round(parseFloat(budgetGb) * 1e9);
     if (budget !== null && (!Number.isFinite(budget) || budget < 0)) {
-      setMessage("Budget must be a non-negative number of GiB, or empty.");
+      setMessage("That limit needs to be a number of GB, or left empty.");
       return;
     }
     const next: Config = {
       ...config,
-      roots: rootsText.split("\n").map((r) => r.trim()).filter(Boolean),
+      roots: rootsText
+        .split("\n")
+        .map((r) => r.trim())
+        .filter(Boolean),
       reclaimable_budget_bytes: budget,
     };
     try {
       const saved = await saveConfig(next);
       setLoaded(saved);
       setConfig(saved.config);
-      setMessage(`Saved to ${saved.path}. Run Scan to apply.`);
+      setMessage("Saved. Tap “Check my disk” to use the new settings.");
     } catch (e) {
       setMessage(String(e));
     }
   };
 
-  const categoryHints: Record<keyof Config["categories"], string> = {
-    projects: "roots you configure above",
-    agent_state: "Claude, Codex, Cursor and similar state",
-    package_caches: "npm, pnpm, uv, cargo, Playwright",
-    local_ci: "act cache and runner images",
-    docker: "images, containers, volumes, build cache",
-  };
+  const lookFor: { key: keyof Config["categories"]; label: string; hint: string }[] = [
+    { key: "projects", label: "My project folders", hint: "the folders listed above" },
+    { key: "agent_state", label: "AI agent history", hint: "Claude, Codex, Cursor and similar" },
+    { key: "package_caches", label: "Downloaded libraries", hint: "things apps download again when needed" },
+    { key: "local_ci", label: "Test-runner files", hint: "from running automated tests here" },
+    { key: "docker", label: "Docker app copies and data", hint: "app copies, saved data, build leftovers" },
+  ];
+
+  const doctorPlain = (name: string) =>
+    (
+      {
+        git: "Project history tool (git)",
+        home: "Your home folder",
+        config: "Settings file",
+        roots: "Folders to check",
+        "history data dir": "Where past checks are remembered",
+        docker: "Docker",
+      } as Record<string, string>
+    )[name] ?? name;
 
   return (
     <div className="screen">
       <h1 className="page-title">Settings</h1>
       <p className="page-sub">
-        Config file <code>{loaded.path}</code>
-        {loaded.exists ? "" : " — not created yet, saving creates it"}
+        Most people never need to change these. Tidyard is careful by default.
+        {technical && (
+          <>
+            {" "}
+            Config file <code>{loaded.path}</code>
+            {loaded.exists ? "" : " (not created yet)"}
+          </>
+        )}
       </p>
 
       <div className="settings-grid">
-        <section className="settings-section">
-          <h2>Roots</h2>
+        <section className="panel settings-section">
+          <h2>Folders to check</h2>
           <p className="section-sub">
-            Project folders to survey, one per line. Known agent and cache locations are always
-            discovered.
+            Where your projects live, one folder per line. Tidyard also checks the usual places AI
+            tools and apps use.
           </p>
           <label className="field">
-            <span>Project roots</span>
+            <span>Project folders</span>
             <textarea rows={4} value={rootsText} onChange={(e) => setRootsText(e.target.value)} />
           </label>
           <div className="toggle-list">
             <label className="toggle-row">
-              <input type="checkbox" checked={config.stay_on_device} onChange={(e) => setConfig({ ...config, stay_on_device: e.target.checked })} />
-              <span className="toggle-label">Stay on same filesystem</span>
-              <span className="toggle-hint">do not cross into mounted drives</span>
+              <input
+                type="checkbox"
+                checked={config.stay_on_device}
+                onChange={(e) => setConfig({ ...config, stay_on_device: e.target.checked })}
+              />
+              <span className="toggle-label">Stay on this drive</span>
+              <span className="toggle-hint">do not wander into plugged-in or network drives</span>
             </label>
           </div>
         </section>
 
-        <section className="settings-section">
-          <h2>Policy</h2>
+        <section className="panel settings-section">
+          <h2>How careful to be</h2>
           <p className="section-sub">
-            Age and budget rules the classifier applies. Unknown is never REMOVE, whatever these
-            say.
+            Tidyard only calls something “Safe to clean” when it can prove it. These settings make
+            it more or less patient, never less careful.
           </p>
           <div className="grid2">
             <label className="field">
-              <span>Minimum age before reclaim candidate (days)</span>
+              <span>Only suggest cleaning things unused for at least (days)</span>
               <input
                 type="number"
                 min={0}
@@ -1001,83 +1038,114 @@ function Settings() {
               />
             </label>
             <label className="field">
-              <span>Reclaimable budget (GiB, empty = none)</span>
+              <span>Warn me if safe-to-clean passes (GB, empty = never)</span>
               <input
                 type="number"
                 min={0}
                 step="0.5"
-                value={budgetGiB}
-                onChange={(e) => setBudgetGiB(e.target.value)}
+                value={budgetGb}
+                onChange={(e) => setBudgetGb(e.target.value)}
               />
             </label>
             <label className="field">
-              <span>History retention (scans)</span>
+              <span>Remember this many past checks</span>
               <input
                 type="number"
                 min={1}
                 value={config.history_retention}
-                onChange={(e) => setConfig({ ...config, history_retention: Number(e.target.value) })}
+                onChange={(e) =>
+                  setConfig({ ...config, history_retention: Number(e.target.value) })
+                }
               />
             </label>
           </div>
           <div className="toggle-list">
             <label className="toggle-row">
-              <input type="checkbox" checked={config.history_enabled} onChange={(e) => setConfig({ ...config, history_enabled: e.target.checked })} />
-              <span className="toggle-label">Record scan history</span>
-              <span className="toggle-hint">powers growth and top movers</span>
+              <input
+                type="checkbox"
+                checked={config.history_enabled}
+                onChange={(e) => setConfig({ ...config, history_enabled: e.target.checked })}
+              />
+              <span className="toggle-label">Remember past checks</span>
+              <span className="toggle-hint">so Tidyard can show what grew since last time</span>
             </label>
           </div>
         </section>
 
-        <section className="settings-section">
-          <h2>Categories</h2>
-          <p className="section-sub">What discovery looks for.</p>
+        <section className="panel settings-section">
+          <h2>What to look for</h2>
+          <p className="section-sub">Turn off anything you do not use.</p>
           <div className="toggle-list">
-            {(Object.keys(config.categories) as (keyof Config["categories"])[]).map((key) => (
+            <label className="toggle-row">
+              <input type="checkbox" checked={includeDocker} onChange={(e) => setIncludeDocker(e.target.checked)} />
+              <span className="toggle-label">Include Docker in the next check</span>
+              <span className="toggle-hint">turn off if you do not use Docker</span>
+            </label>
+            {lookFor.map(({ key, label, hint }) => (
               <label className="toggle-row" key={key}>
-                <input type="checkbox" checked={config.categories[key]} onChange={() => toggle(key)} />
-                <span className="toggle-label">{key.replace("_", " ")}</span>
-                <span className="toggle-hint">{categoryHints[key]}</span>
+                <input
+                  type="checkbox"
+                  checked={config.categories[key]}
+                  onChange={() => toggle(key)}
+                />
+                <span className="toggle-label">{label}</span>
+                <span className="toggle-hint">{hint}</span>
               </label>
             ))}
           </div>
         </section>
 
-        <section className="settings-section">
-          <h2>Doctor</h2>
-          <p className="section-sub">Read-only checks: git, config, roots, history directory, Docker.</p>
+        <section className="panel settings-section">
+          <h2>Health check</h2>
+          <p className="section-sub">
+            Quick read-only checks that Tidyard can see what it needs: your folders, settings, and
+            Docker if you use it.
+          </p>
           <button
             className="btn"
-            onClick={() => runDoctor().then(setDoctorReport).catch((e) => setMessage(String(e)))}
+            onClick={() =>
+              runDoctor()
+                .then(setDoctorReport)
+                .catch((e) => setMessage(String(e)))
+            }
           >
-            Run diagnostics
+            Run health check
           </button>
           <div ref={doctorRef}>
             {doctorReport && (
-              <table className="ledger doctor-ledger">
-                <tbody>
-                  {doctorReport.checks.map((c) => (
-                    <tr key={c.name}>
-                      <td className="ev-cell">
-                        <span className={`ev-status ev-${c.status === "ok" ? "pass" : c.status === "warn" ? "unknown" : "fail"}`}>
-                          {c.status}
-                        </span>
-                      </td>
-                      <td>
-                        <div className="ev-name">{c.name}</div>
-                        <div className="ev-detail">{c.detail}</div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <>
+                <p className="doctor-summary">
+                  {doctorReport.healthy
+                    ? "All good — Tidyard can see what it needs."
+                    : "Something needs attention below. Tidyard still only reads, so nothing is at risk."}
+                </p>
+                <table className="ledger doctor-ledger">
+                  <tbody>
+                    {doctorReport.checks.map((c) => (
+                      <tr key={c.name}>
+                        <td className="ev-cell">
+                          <span
+                            className={`ev-status ev-${c.status === "ok" ? "pass" : c.status === "warn" ? "unknown" : "fail"}`}
+                          >
+                            {c.status === "ok" ? "good" : c.status === "warn" ? "note" : "problem"}
+                          </span>
+                        </td>
+                        <td>
+                          <div className="ev-name">{doctorPlain(c.name)}</div>
+                          <div className="ev-detail">{c.detail}</div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </>
             )}
           </div>
         </section>
       </div>
 
       <div className="settings-save">
-        <button className="btn primary" onClick={() => void save()}>
+        <button className="btn primary big" onClick={() => void save()}>
           Save settings
         </button>
         {message && <span className="save-message">{message}</span>}

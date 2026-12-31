@@ -184,3 +184,86 @@ examples/ in full, then audit → direction → nine passes.
 Credit: method from unslop by Damir Sokolovsky
 ([@heydamir](https://x.com/heydamir)),
 https://github.com/heydamir/unslop, CC BY 4.0.
+
+## Round 3 (2026-12-31) — simplify for normal people
+
+Muhammad rejected round 2: "complete mess, even more complicated".
+His correction on audience: Tidyard's main target users are also
+normal, non-technical people who use AI agents (Claude, Codex,
+Cursor) and whose disk fills up — not only developers. They do not
+know Docker build cache, allocated vs apparent, verdicts or
+worktrees. Round 2 optimised for cleverness; round 3 optimises for
+being understood in five seconds. Unslop quality bar kept (quiet
+chrome, one accent with meaning, no gradients/glows/emoji icons,
+4px spacing, sentence case); the surveyor/plot-map theme, serif
+type and jargon-first labels are gone.
+
+### Direction (five lines)
+
+- **Product.** Shows a non-technical AI-agent user what is filling
+  their disk, what is safe to clean, and why — in plain words.
+- **Character.** Calm, friendly, trustworthy.
+- **World.** A tidy home, not a survey office: warm off-white
+  surfaces, one clear answer per screen, reassurance that nothing
+  is deleted without approval.
+- **Moments.** (1) The one big number: "15.5 GB can be safely
+  cleaned" in rose. (2) The three plain groups — Safe to clean /
+  Check first / In use — keep — as the whole mental model.
+- **Signature.** Every technical thing gets a plain name plus a
+  one-line explanation ("Old build leftovers — apps rebuild them");
+  the technical name is small print behind a toggle.
+
+### Plain-language mapping (examples, full table in app/src/plain.ts)
+
+| Technical | Plain name | Plain explanation |
+|---|---|---|
+| Docker build cache | Old build leftovers | Leftover pieces from building apps. Safe to remove — apps rebuild them |
+| Docker image | App copy | A downloaded copy of an app that runs in Docker |
+| Docker volume | Saved app data | Data an app saved for later, like a database. Check before removing |
+| pnpm store | Shared download store | One shared copy of downloaded code libraries all projects link to |
+| ms-playwright | Test browser downloads | Browser copies for automated testing. They re-download when needed |
+| node_modules | Project libraries | Downloaded libraries for one project copy |
+| .codex / .claude | Codex / Claude history and settings | Your past AI sessions and settings — this is your history |
+| Git worktree | Extra project copy | An extra copy of your project, often made by an AI agent |
+| REMOVE | Safe to clean | Old leftovers; apps rebuild or re-download them |
+| NEEDS-DECISION | Check first | Might matter to you; never touched without you deciding |
+| KEEP-ACTIVE | In use — keep | An app is using these, or they hold unsaved work |
+| Doctor | Health check | Quick read-only checks Tidyard can see what it needs |
+
+Reasons and evidence are translated too: "ignored .env present"
+becomes "Contains a settings or passwords file", "clean, merged,
+pushed" becomes "Finished, and the work is saved online — nothing
+would be lost", "referenced by container" becomes "An app is using
+this right now". The exact technical wording stays in the
+technical-details expander.
+
+### Decisions
+
+- **Units:** simple view uses decimal GB (like Explorer and disk
+  packaging); technical mode shows exact GiB allocated/apparent.
+- **Layout:** light warm surface, large type (16px base, 42px
+  headline, 64px safe number), 44px+ targets, works at 1280×800
+  and 1440×900 with no horizontal scroll (verified).
+- **Flow:** Home ("Your disk is almost full" + big safe number +
+  three groups + what's taking space + biggest things) → group or
+  item → "Why is this safe?" plain checklist → Cleanup plan
+  ("Here's what would be cleaned. Nothing is deleted yet.").
+- **Progressive disclosure:** "Technical details" toggle in the
+  top bar, default off; proof drawer and plan have their own
+  expanders. Paths, verdict codes, evidence and would-run commands
+  live there.
+- **Safety reassurance is copy, everywhere:** footer, home card,
+  plan subtitle and empty states all say Tidyard deletes nothing
+  and approval comes first (true for v0.1).
+- Removed: treemap/plot map, serif, surveyor copy, verdict stamps,
+  allocated/apparent on the home screen, "Yard/Items/Reclaim plan"
+  tab names (now Home / Everything found / Cleanup plan / Settings).
+- Kept: scan + progress + cancel, search/filter/sort with plain
+  labels, keyboard navigation, overlay proof drawer (no column
+  collapse), grouped plan with total, grouped settings, health
+  check scrolling into view, 47-item realistic demo data, demo
+  strip small and muted.
+
+Credit: method from unslop by Damir Sokolovsky
+([@heydamir](https://x.com/heydamir)),
+https://github.com/heydamir/unslop, CC BY 4.0.
