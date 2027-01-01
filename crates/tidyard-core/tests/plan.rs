@@ -94,6 +94,7 @@ fn options(home: &Path) -> DiscoveryOptions {
         },
         include_docker: false,
         docker_top_n: 20,
+        process_snapshot: Some(Ok(tidyard_core::ProcessSnapshot::complete(Vec::new()))),
     }
 }
 

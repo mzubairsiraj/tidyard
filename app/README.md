@@ -12,10 +12,10 @@ app/
   package.json / package-lock.json
   index.html, vite.config.ts, tsconfig.json
   src/                  # React frontend (display only)
-    App.tsx             # Dashboard · Items · Item detail · Plan · Settings
+    App.tsx             # Home · Review & clean · Cleaned items · History · Items · Settings
     api.ts              # IPC boundary (+ labelled demo fallback in browser)
     types.ts            # mirrors of core serde JSON
-    demo.ts             # browser-only demo data, banner-labelled
+    demo.ts             # browser-only demo data + simulated clean flow, banner-labelled
   src-tauri/            # Tauri 2 shell — EXCLUDED from the Cargo workspace
     src/lib.rs          # named commands delegating to tidyard-app-api
     tauri.conf.json     # window, CSP, bundle
@@ -43,9 +43,18 @@ Named commands only; the frontend has no shell/filesystem/network access:
 | `get_report(group_by)` | history report + diff vs previous scan |
 | `get_config()` / `save_config(config)` | validated, atomic config write |
 | `run_doctor()` | read-only environment diagnostics |
+| `execute_cleanup(request)` | ticked review batch: app-api re-discovers, re-previews, constructs approval types, executes via core Executor (Phase 5) |
+| `cancel_cleanup()` | honoured between cleanup groups |
+| `list_cleaned_items()` | quarantine contents + put-back countdown data |
+| `restore_cleaned_item(uid, keep_both, create_parent)` | put one cleaned item back (never overwrites; structured conflict) |
+| `delete_cleaned_item_now(uid)` | delete one cleaned item for good (explicit UI confirm first) |
+| `get_audit_history(limit)` | plain audit history entries (technical rows marked, not dropped) |
 
-Progress is emitted as `scan-progress` stage events. Scans run off the
-UI thread.
+Progress is emitted as `scan-progress` / `cleanup-progress` stage
+events. Scans and cleaning run off the UI thread. The frontend sends
+only ticked item ids; approval types are constructed in
+`tidyard-app-api` after re-preview binding — see
+`docs/v0.2/phase-5-design.md`.
 
 ## Develop / build
 

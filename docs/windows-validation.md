@@ -1,131 +1,141 @@
-# Phase 7 — Windows validation pack (for Muhammad's machine)
+# Windows validation pack v2 — merged Phase A + v0.2 Phases 1–9
 
-Tidyard is Windows-first, but Phases 1–6 were built and tested in a
-Linux VM. The Windows code paths (allocated size, hardlink dedup,
-Docker named pipe + contexts, GUI free-space, Tauri shell) are
-**cross-compiled only** — they have never run on Windows. This pack is
-the checkpoint that changes that. Everything here is read-only
-regarding your data: Tidyard v0.1 deletes nothing, and the fixture
-steps only create files inside one scratch folder you can delete
-afterwards.
+For Muhammad's machine, before publishing v0.2.0. This merges the
+deferred Phase A list (native window, installer, scan re-measure)
+with every v0.2 phase's live-Windows steps, so you validate **once**.
+Supersedes the v0.1 pack (its steps 1–7 already passed 2026-12-29;
+still-valid checks are folded in below).
 
-**How to use:** run the steps in order in PowerShell, check each
-**Pass:** line, and paste back the outputs marked 📋 (plus any step
-that fails, with its full error). Roughly 30–60 minutes, most of it
-toolchain installs/compiles. Skip nothing silently — "step N failed
-with X" is a perfectly good result; that's what this phase is for.
+**How to use:** run steps in order in PowerShell, check each
+**Pass:** line, paste back outputs marked 📋 (plus any failure in
+full). "Step N failed with X" is a perfectly good result.
 
----
+**Safety rules for this pack:**
 
-## 0. Prerequisites (install once)
+- Fixture steps only touch `$HOME\tidyard-fixture` and throwaway
+  Docker/git objects created by the step itself. Delete the fixture
+  folder afterwards if you want.
+- Every cleaning command is run **dry-run first**; only add `--yes`
+  where the step says so, and only on fixture/throwaway items.
+- Never run `clean --yes` without a root path during validation
+  (that would offer real caches). Docker/worktree `--yes` steps use
+  objects the step created for exactly this.
+- vhdx compaction (step 12) is optional-but-listed: it needs you to
+  quit Docker/WSL and run a script as administrator yourself. Skip
+  it explicitly rather than silently if you don't want to.
 
-| Tool | Why | Install |
-|---|---|---|
-| Git for Windows | clone + worktree checks | https://git-scm.com/download/win |
-| Rust (rustup, MSVC toolchain) | build CLI + app | https://rustup.rs — accept defaults (`x86_64-pc-windows-msvc`) |
-| Visual Studio Build Tools 2022 | MSVC linker + Windows SDK | https://visualstudio.microsoft.com/visual-cpp-build-tools/ — workload **"Desktop development with C++"** |
-| Node.js 20+ LTS | frontend + Tauri CLI | https://nodejs.org |
-| WebView2 runtime | Tauri GUI renders in it | Preinstalled on Windows 11 / current Windows 10; else https://developer.microsoft.com/microsoft-edge/webview2/ |
-| Docker Desktop | named-pipe live test (step 6) | https://www.docker.com/products/docker-desktop/ — start it before step 6 |
-
-Verify (📋 paste output):
+Roughly 60–90 minutes, most of it compiles. Prerequisites: Git,
+Rust (MSVC), VS Build Tools 2022 (Desktop C++), Node 20+, WebView2,
+Docker Desktop started for steps 6/8.
 
 ```powershell
 git --version; rustc --version; cargo --version; node --version; npm --version; docker --version
 ```
 
-**Pass:** all six print versions. (`docker --version` only proves the
-CLI exists; the daemon test is step 6.)
+**Pass:** all six print versions. 📋
 
-## 1. Clone and run the test suite
+---
+
+## 1. Get the code, run tests (Phase A + all phases)
 
 ```powershell
 cd $HOME
 git clone https://github.com/mzubairsiraj/tidyard.git
 cd tidyard
+# If validating the local v0.2 branch bundle instead, check it out here.
 cargo test --workspace
+.\scripts\ci-local.ps1
 ```
 
-**Pass:** every suite `ok`, 0 failed (80 tests at Phase 7 prep).
-📋 Paste the final `test result:` lines (or the first failure in full).
-This is the first time the Windows `cfg` code — `winapi.rs`, process
-check, named pipe — actually compiles under MSVC and the
-Windows-only logic runs at all.
+**Pass:** every suite `ok`, 0 failed; local CI summary PASS (note any
+SKIP). 📋 final `test result:` lines + CI summary.
 
-## 2. Build the CLI and run doctor
+## 2. Build CLI, version, doctor
 
 ```powershell
 cargo build --release -p tidyard-cli
 $tid = ".\target\release\tidyard.exe"
 & $tid --version
 & $tid doctor
+& $tid config path
 ```
 
-**Pass:** version prints; doctor lines are `ok`/`warn` with no `fail`
-(Docker warning is fine if Desktop isn't started yet; config/roots
-warnings are fine on first run). 📋 Paste doctor output — it also
-confirms the config path (`%APPDATA%\tidyard\config.toml`) and data
-dir (`%LOCALAPPDATA%\tidyard`) resolve where expected.
+**Pass:** `tidyard 0.2.0`; doctor `ok`/`warn`, no `fail` (Docker warn
+OK if Desktop not started); config under `%APPDATA%\tidyard`. 📋
 
-## 3. Allocated size vs Explorer (NTFS fixture)
-
-Creates a scratch folder with known files, including a sparse-ish
-case and a hardlink pair (pnpm-store style):
+## 3. Scan fixture: allocated size + hardlink (Phase A re-measure)
 
 ```powershell
 $fix = "$HOME\tidyard-fixture"
-New-Item -ItemType Directory -Force "$fix\node_modules\pkg" | Out-Null
-[IO.File]::WriteAllBytes("$fix\node_modules\pkg\a.bin", (New-Object byte[] 100000))
-[IO.File]::WriteAllBytes("$fix\node_modules\pkg\b.bin", (New-Object byte[] 12345))
-[IO.File]::WriteAllBytes("$fix\small.txt", (New-Object byte[] 10))
-New-Item -ItemType HardLink -Path "$fix\node_modules\pkg\a-link.bin" -Target "$fix\node_modules\pkg\a.bin" | Out-Null
+New-Item -ItemType Directory -Force "$fix\proj\node_modules\pkg" | Out-Null
+[IO.File]::WriteAllBytes("$fix\proj\node_modules\pkg\a.bin", (New-Object byte[] 100000))
+[IO.File]::WriteAllBytes("$fix\proj\node_modules\pkg\b.bin", (New-Object byte[] 12345))
+New-Item -ItemType HardLink -Path "$fix\proj\node_modules\pkg\a-link.bin" -Target "$fix\proj\node_modules\pkg\a.bin" | Out-Null
 & $tid scan $fix
-```
-
-Then in Explorer: right-click `$fix` → Properties → note **Size** and
-**Size on disk**.
-
-**Pass:**
-- Tidyard *apparent* ≈ Explorer **Size** (212,355 bytes: hardlink
-  counted per link in apparent, like Explorer).
-- Tidyard *allocated* ≈ Explorer **Size on disk**, and crucially the
-  100,000-byte hardlinked file is counted **once** in allocated, not
-  twice. Small differences (one cluster, 4 KiB) are acceptable —
-  note them; a ~100 KB excess means hardlink dedup failed.
-📋 Paste the scan output + Explorer's two numbers.
-
-Cleanup when done (optional, your call): `Remove-Item -Recurse $fix`
-
-## 4. Scan your real projects folder (performance + sanity)
-
-```powershell
 Measure-Command { & $tid scan "C:\path\to\your\projects" }
-& $tid scan "C:\path\to\your\projects" --top 10
 ```
 
-(Use your actual projects root.) **Pass:** completes without errors
-or a hang; top dirs look like your real heavy folders
-(`node_modules`, `target`, …); allocated ≥ apparent is normal,
-allocated wildly larger (2×+) is a bug — report it. 📋 Paste the
-timing + top-10 table. This also measures the per-file handle opens
-for hardlink identity on real hardware — if it's slow, we narrow it.
+**Pass:** apparent ≈ Explorer Size; allocated ≈ Size on disk with the
+100 KB hardlinked file counted **once**; real-projects scan finishes
+well under 80 s with sane totals. 📋 scan output + timing + Explorer
+numbers.
 
-## 5. Worktrees on a real repo
+## 4. Plan + check (read-only)
 
 ```powershell
-cd C:\path\to\a\repo\you\use
-& $tid worktrees
+& $tid plan $fix
+& $tid check $fix
+& $tid report
 ```
 
-**Pass:** your main worktree is `KEEP-ACTIVE`; any extra worktrees get
-verdicts whose reasons match reality (dirty ⇒ KEEP, merged+pushed+
-clean ⇒ REMOVE candidate, ignored `.env` ⇒ NEEDS-DECISION). Nothing
-is deleted — v0.1 has no delete code. 📋 Paste output (redact repo
-names if you prefer, keep verdicts/reasons).
+**Pass:** plan shows dry-run wording, deletes nothing; on Windows
+filesystem items may be Check-first (process check Unknown by
+design) with that reason shown plainly; check exits 0/2, cleans
+nothing; report shows the recorded scan. 📋
 
-## 6. Docker Desktop: named pipe + context (the big one)
+## 5. Clean → quarantine → put back (Phases 1–2, fixture only)
 
-Start Docker Desktop, wait until it says running, then:
+Make the fixture old enough to be offered, then dry-run, clean,
+list, restore, and confirm bytes return:
+
+```powershell
+(Get-Item "$fix\proj\node_modules").LastWriteTime = (Get-Date).AddDays(-60)
+Get-ChildItem -Recurse $fix | ForEach-Object { $_.LastWriteTime = (Get-Date).AddDays(-60) }
+& $tid clean $fix
+```
+
+**Pass:** dry-run lists what WOULD be cleaned and moves nothing
+(fixture still there). 📋 Then, only if the dry-run lists the fixture
+`node_modules`:
+
+```powershell
+& $tid clean $fix --yes
+& $tid quarantine list
+& $tid history
+```
+
+**Pass:** fixture `node_modules` gone from `$fix`, listed in
+quarantine with a put-back-by date ~14 days out, history shows the
+clean. Note: same-volume quarantine frees no space yet — wording
+must say so, not promise instant GB. 📋 Copy the UID from the list:
+
+```powershell
+& $tid quarantine restore <UID>
+Test-Path "$fix\proj\node_modules\pkg\a.bin"
+```
+
+**Pass:** `True`, file size 100000, quarantine list no longer shows
+it, history shows the put-back. 📋
+
+Locked-file check (Phase 7): open a fixture file in an editor (or
+hold it open), re-run `clean $fix --yes` — **Pass:** item skipped
+with a plain "an app is using this" reason, batch continues, nothing
+force-closed. Close it, re-run — cleans. Then restore again. 📋
+
+Kill switch: `$env:TIDYARD_NO_CLEAN=1; & $tid clean $fix --yes` —
+**Pass:** plain refusal, nothing moved. `Remove-Item Env:TIDYARD_NO_CLEAN`. 📋
+
+## 6. Docker read-only (Phase A)
 
 ```powershell
 docker context ls
@@ -133,92 +143,149 @@ docker system df
 & $tid docker
 ```
 
-**Pass:**
-- `tidyard docker` connects (no "not reachable", no 120 s timeout)
-  and its endpoint label matches your context — with the default
-  Desktop setup expect `npipe:////./pipe/dockerDesktopLinuxEngine`
-  (read from `~/.docker/config.json` context) or
-  `npipe:////./pipe/docker_engine`.
-- Per-type totals/reclaimable match `docker system df` (small
-  rounding differences OK; missing types or 10× differences are bugs).
-- Named volumes are `NEEDS-DECISION`, never in reclaimable totals.
-📋 Paste all three outputs. If it hangs >2 minutes, Ctrl+C and report
-that — the pipe timeout should have fired at 120 s; a longer hang is
-itself a finding.
+**Pass:** connects via named pipe (endpoint label matches context),
+totals match `docker system df` (rounding OK), named volumes are
+Check-first and never in reclaimable. 📋 all three outputs.
 
-Also try, if you use WSL2-hosted projects:
-`& $tid scan "\\wsl$\<distro>\home\<you>\projects"` — **Pass:** scans
-without error; note the speed. Remember the vhdx caveat: reclaiming
-inside WSL2/Docker doesn't shrink the host virtual disk.
-
-## 7. Plan + report end-to-end
+## 7. Worktree classification (read-only)
 
 ```powershell
-& $tid config path
-& $tid plan --discover
-& $tid report
+cd C:\path\to\a\repo\you\use
+& $tid worktrees
 ```
 
-**Pass:** plan shows the "DRY RUN, nothing deleted" banner; on Windows
-expect **zero or few REMOVE actions** — the process check is
-deliberately Unknown on Windows (no supported API for another
-process's cwd), so filesystem REMOVE verdicts downgrade to
-NEEDS-DECISION with that reason shown, ideally naming agent/dev
-processes detected running. That is the designed safe behaviour, not
-a bug — but confirm the reason text reads clearly. Report shows the
-scan you just recorded. 📋 Paste plan + report output.
+**Pass:** main worktree KEEP; verdicts/reasons match reality
+(dirty ⇒ keep, `.env` ⇒ check-first). Nothing deleted. 📋
 
-## 8. GUI: build, launch, screenshot
+## 8. Docker reclaim (Phase 3, throwaway objects only)
+
+```powershell
+docker volume create tidyard-validation-named
+docker volume create
+docker run --name tidyard-validation-stopped hello-world
+& $tid clean --docker
+```
+
+**Pass:** dry-run lists only proven-safe throwaway items (stopped
+container, anonymous volume if unreferenced); the **named** volume
+`tidyard-validation-named` is never listed as cleanable. 📋 Only
+then:
+
+```powershell
+& $tid clean --docker --yes --irreversible
+docker volume ls
+docker ps -a
+```
+
+**Pass:** throwaway stopped container/anonymous volume gone; named
+volume still present; wording before confirming said these cannot
+be put back. Clean up yourself: `docker volume rm tidyard-validation-named`. 📋
+
+## 9. Worktree removal (Phase 4, throwaway repo only)
+
+```powershell
+$repo = "$fix\repo"; New-Item -ItemType Directory -Force $repo | Out-Null
+cd $repo; git init -b main; git config user.email t@t.t; git config user.name t
+"hi" | Out-File a.txt; git add .; git commit -m init
+git worktree add "$fix\repo-wt" -b feature
+cd "$fix\repo-wt"; "x" | Out-File b.txt; git add .; git commit -m feat
+cd $repo; git merge feature --no-edit
+git worktree list
+& $tid clean $fix --worktrees
+```
+
+**Pass:** dry-run offers the extra copy only if merged+pushed proof
+passes — with no remote it must say Check-first/not offered (that is
+correct safe behaviour; note the wording). If you add a local bare
+remote and push, re-run: offered, branch-kept wording shown. Only
+then `--yes --irreversible`, and **Pass:** copy gone, `git branch`
+still shows `feature`, main repo untouched. 📋
+
+## 10. Scheduled check + alerts (Phase 6)
+
+```powershell
+& $tid schedule install
+& $tid schedule status
+& $tid schedule install --yes
+& $tid schedule status
+schtasks /query /tn "*tidyard*" /fo LIST
+& $tid schedule uninstall --yes
+& $tid schedule status
+```
+
+**Pass:** install dry-run changes nothing and shows exact
+registration; after `--yes`, status + Task Scheduler agree (weekly
+default); uninstall removes it; status says off. Wording discloses
+that scheduled checks delete quarantined items whose put-back window
+ended. Automatic cleaning stays off (check Settings/config). 📋
+
+## 11. Desktop app: native window, tray, autostart, update (Phases 5, 9; Phase A)
 
 ```powershell
 cd app
-npm install
+npm ci
 npx tauri icon src-tauri/icons/icon.svg
 npm run tauri dev
 ```
 
-First build compiles the Tauri shell (several minutes). **Pass:** the
-Tidyard window opens (dark, rose accent), Dashboard loads, **Scan**
-runs with progress and fills Dashboard/Items/Plan with numbers that
-match `tidyard plan --discover` from step 7, free-space header shows
-your drive's real free space, Settings shows your config, Doctor
-panel matches step 2. 📋 **Screenshot of the Dashboard after a scan**
-+ any console/build errors in full. This is the first time the shell
-has ever compiled or launched — build errors here are expected
-possibilities, not failures of the exercise.
+**Pass:** native window opens with real data (no demo banner),
+plain-language home, Check my disk fills Safe/Check/Keep matching
+CLI numbers, review-and-clean screen shows reversible/irreversible
+split, Cleaned items + history screens work, tray icon appears with
+last-check/scheduled lines and Open/Check/Cleaned/Quit, left-click
+focuses. 📋 Screenshot after a check + any build errors in full.
 
-## 9. Installer bundle
+Then in Settings: (a) close window → quits (default); turn on
+close-to-tray, save, close → hides, tray Open brings it back, Quit
+exits; relaunch while hidden → running window reappears (single
+instance). (b) Turn tray icon off → icon gone, closing quits.
+(c) Start-at-sign-in on + save → `& $tid autostart status` shows
+registered; Task Manager → Startup apps lists Tidyard; toggle off →
+removed. (d) Check for updates → plain "no release published yet"
+(until v0.2.0 publishes); same via `& $tid update-check`, exit 0. 📋
+
+## 12. vhdx guided compaction (Phase 8; optional, explicit)
 
 ```powershell
+& $tid vhdx
+& $tid vhdx compact
+```
+
+**Pass:** lists your real Docker/WSL disk files with sizes + plain
+explanation; compact dry-run shows exact steps/script and writes
+nothing. Only if you choose to go further: quit Docker Desktop/WSL,
+`& $tid vhdx compact --yes --admin-understood`, read the generated
+script, run it yourself in an administrator PowerShell, note
+before/after sizes. Tidyard must never elevate or close Docker for
+you. 📋 sizes before/after, or "skipped step 12" explicitly.
+
+## 13. Installer (Phase A)
+
+```powershell
+cd app
 npm run tauri build
 ```
 
-**Pass:** produces an installer under
-`app\src-tauri\target\release\bundle\` (MSI and/or NSIS `.exe`).
-Install it, launch Tidyard from the Start menu, run one scan.
-📋 Report installer filename/size, whether install + first run worked,
-and any SmartScreen/WebView2 prompts you hit. (Unsigned installer ⇒
-SmartScreen warning is expected in v0.1; note it, don't fight it.)
+**Pass:** MSI/NSIS under `src-tauri\target\release\bundle\`; install,
+launch from Start menu, run one check; note SmartScreen/WebView2
+behaviour (unsigned ⇒ SmartScreen warning expected). 📋 installer
+filename/size + first-run result.
 
 ---
 
-## Known caveats going in (not bugs if you see them)
+## Known caveats going in (not bugs)
 
-- **No filesystem REMOVE on Windows yet** — process check Unknown by
-  design (step 7). Docker/worktree verdicts are unaffected. Enabling
-  REMOVE needs a completeness proof for process cwd — a safety-rule
-  change, decided separately with evidence from this run.
-- **Allocated size** = `GetCompressedFileSizeW` rounded up to cluster
-  size; tiny MFT-resident files may differ from Explorer by a cluster.
-- **Docker pipe timeout** leaks one blocked thread per wedged call
-  (bounded, documented in code); CLI exits anyway.
-- **Unsigned installer** ⇒ SmartScreen prompt.
-- **vhdx**: deleting inside Docker/WSL2 doesn't shrink the host disk
-  image; guided compaction is v0.2.
+- Filesystem Safe downgrades to Check-first on Windows (process
+  check Unknown); ticking them yourself for quarantine is the
+  designed route.
+- Same-volume quarantine frees space only at expiry/Delete now.
+- Docker/WSL vhdx does not shrink until compaction (step 12).
+- Unsigned installer ⇒ SmartScreen prompt.
+- Squash/rebase merges may look unmerged (keep, never false-safe).
 
-## What happens with your results
+## What happens with results
 
-Each 📋 output gets checked against the pass criteria; discrepancies
-become fixes (with tests) or documented explanations, then Phase 7
-closes and Phase 8 (CI matrix incl. Windows + v0.1.0 release) starts.
-Publishing the release still needs your explicit go.
+Each 📋 is checked against its Pass line; failures become fixes with
+tests, then affected steps re-run. Publishing v0.2.0 still needs
+Muhammad's explicit go after this pack passes
+(`docs/release-checklist.md`).

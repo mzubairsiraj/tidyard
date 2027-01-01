@@ -67,6 +67,7 @@ fn options(home: &Path, roots: Vec<PathBuf>) -> DiscoveryOptions {
         config,
         include_docker: false,
         docker_top_n: 20,
+        process_snapshot: Some(Ok(tidyard_core::ProcessSnapshot::complete(Vec::new()))),
     }
 }
 
@@ -228,12 +229,13 @@ fn docker_items_carry_verdicts() {
         top_images: vec![ImageItem {
             id: "sha256:abc".into(),
             tags: vec![],
+            repo_digests: vec![],
             dangling: true,
             created_unix: 0,
             size_bytes: 1_000,
             shared_bytes: 400,
             unique_bytes: 600,
-            containers: 0,
+            containers: Some(0),
             verdict: Verdict::Remove,
             reason: "dangling".into(),
         }],
@@ -242,9 +244,11 @@ fn docker_items_carry_verdicts() {
             name: "db-data".into(),
             driver: "local".into(),
             mountpoint: "/var/lib/docker/volumes/db-data".into(),
+            labels: Default::default(),
+            anonymous_label: false,
             anonymous: false,
             size_bytes: Some(5_000),
-            ref_count: 0,
+            ref_count: Some(0),
             verdict: Verdict::NeedsDecision,
             reason: "named volume".into(),
         }],
@@ -294,4 +298,74 @@ fn windows_vhdx_note_has_no_stretched_spaces() {
         .expect("windows discovery emits vhdx note");
     assert!(!note.contains("  "), "stretched spaces in note: {note:?}");
     assert!(note.contains("does not shrink"));
+}
+
+#[test]
+fn phase7_session_activity_attached_and_d7_gates_verdict() {
+    // Old build dir (dir backdated) + fresh matched Claude
+    // session + fresh global Codex session.
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let project = h.join("projects/old");
+    write(&project.join("node_modules/dep/index.js"), 5_000);
+    let backdate = |path: &Path| {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 90 * 86_400;
+        let out = Command::new("touch")
+            .args(["-d", &format!("@{epoch}")])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    backdate(&project.join("node_modules/dep/index.js"));
+    backdate(&project.join("node_modules"));
+    let encoded: String = project
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    write(
+        &h.join(".claude/projects").join(&encoded).join("s.jsonl"),
+        100,
+    );
+    write(&h.join(".codex/sessions/2027/01/01/r.jsonl"), 100);
+
+    let run = |d7: bool| {
+        let mut opts = options(h, vec![h.join("projects")]);
+        opts.config.recent_activity_blocks_remove = d7;
+        discover(&opts)
+    };
+    // D7 off: Safe, with plain recent-activity reason; global
+    // Codex note present and verdict-neutral.
+    let report = run(false);
+    let nm = report
+        .items
+        .iter()
+        .find(|i| i.category == Category::NodeModules)
+        .unwrap();
+    assert_eq!(nm.verdict, Verdict::Remove, "{nm:?}");
+    assert_eq!(nm.agent_session_agent.as_deref(), Some("claude"));
+    assert!(nm
+        .reasons
+        .iter()
+        .any(|r| r.contains("Claude was active in this project")));
+    assert!(report
+        .notes
+        .iter()
+        .any(|n| n.contains("Codex was active") && n.contains("changes no verdict")));
+    // D7 on: same yard, Check first.
+    let report = run(true);
+    let nm = report
+        .items
+        .iter()
+        .find(|i| i.category == Category::NodeModules)
+        .unwrap();
+    assert_eq!(nm.verdict, Verdict::NeedsDecision, "{nm:?}");
+    assert_eq!(nm.reclaimable_bytes, None);
 }

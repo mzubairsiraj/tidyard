@@ -108,7 +108,18 @@ impl Category {
             "dist" | "build" | "out" => Category::BuildOutput,
             // AI coding-agent state folders (Claude Code, Codex, Cursor,
             // Copilot, generic agent worktree/state dirs).
-            ".claude" | ".codex" | ".cursor" | ".copilot" | ".aider" => Category::AgentState,
+            ".claude"
+            | ".codex"
+            | ".cursor"
+            | ".copilot"
+            | ".aider"
+            | ".continue"
+            | ".windsurf"
+            | ".gemini"
+            | ".codeium"
+            | ".github-copilot"
+            | "github-copilot"
+            | "github.copilot-chat" => Category::AgentState,
             // nektos/act local GitHub Actions cache/artifacts.
             ".act" | "act-cache" => Category::LocalCiCache,
             // Package-manager caches by their conventional names.

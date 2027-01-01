@@ -1,10 +1,14 @@
-//! Docker read-only accounting (Spike 2).
+//! Docker accounting (Spike 2) + the Engine API transport.
 //!
-//! Talks to the Docker Engine API with two GET requests — `/version` and
-//! `/system/df` — and turns the response into a [`DockerReport`] with
-//! per-type totals, Docker's own reclaimable estimates, top items by size,
-//! and safety labels following the MVP rules. **Read-only:** this module
-//! contains no prune/delete/remove call, not even behind a flag.
+//! Accounting talks to the Docker Engine API with two GET requests —
+//! `/version` and `/system/df` — and turns the response into a
+//! [`DockerReport`] with per-type totals, Docker's own reclaimable
+//! estimates, top items by size, and safety labels following the MVP
+//! rules. The accounting surface stays read-only; the only mutating
+//! calls in the crate are the four Phase 3 reclaim requests issued by
+//! `docker_reclaim` through [`http_request`] (crate-private), each
+//! re-proved immediately before it runs. See
+//! `docs/v0.2/phase-3-design.md`.
 //!
 //! Transport choice: raw synchronous HTTP/1.1 over the unix socket /
 //! Windows named pipe / TCP, instead of the `bollard` crate. Bollard
@@ -29,12 +33,39 @@
 //! fixture files, not yet run against a real Docker Desktop install.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 /// Safety label, shared by all adapters (defined in `item`).
 pub use crate::item::Verdict;
+
+/// Docker's marker on volumes it created without a name (Engine 23 /
+/// API 1.42+). Anonymous proof is this label **and** a lowercase
+/// 64-hex name; either alone is not proof (a person can name a
+/// volume with 64 hex characters, and pre-23 anonymous volumes have
+/// no label — those stay Check-first, never deleted).
+pub const ANONYMOUS_VOLUME_LABEL: &str = "com.docker.volume.anonymous";
+
+/// Display labels come from the daemon (names/tags/descriptions):
+/// strip control characters so a crafted label cannot inject
+/// terminal escapes into CLI output.
+pub(crate) fn clean_label(label: &str) -> String {
+    label.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn short_ref(reference: &str) -> String {
+    let hex = reference.strip_prefix("sha256:").unwrap_or(reference);
+    let short: String = hex.chars().take(12).collect();
+    if reference.starts_with("sha256:") {
+        format!("sha256:{short}…")
+    } else if hex.chars().count() > 12 {
+        format!("{short}…")
+    } else {
+        reference.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DaemonInfo {
@@ -59,16 +90,42 @@ pub struct TypeTotals {
 pub struct ImageItem {
     pub id: String,
     pub tags: Vec<String>,
+    /// Meaningful `RepoDigests` references (`<none>@<none>` removed).
+    /// A digest reference means the image is named by content even
+    /// when it has no tag, so it is not dangling.
+    pub repo_digests: Vec<String>,
     pub dangling: bool,
     pub created_unix: i64,
     pub size_bytes: u64,
     pub shared_bytes: u64,
     /// `size - shared`: bytes freed if only this image goes (estimate).
     pub unique_bytes: u64,
-    /// Containers using this image; -1 if Docker did not report it.
-    pub containers: i64,
+    /// Containers using this image. `None` = Docker did not report
+    /// it (missing or negative): unknown, therefore Check-first.
+    pub containers: Option<i64>,
     pub verdict: Verdict,
     pub reason: String,
+}
+
+impl ImageItem {
+    /// Human label: tag(s), else digest reference(s), else a short
+    /// unnamed-image id. Never the full hash alone when Docker gave
+    /// the image a name a person can recognise.
+    pub fn display_label(&self) -> String {
+        let tags: Vec<&str> = self
+            .tags
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.is_empty() && *t != "<none>:<none>" && *t != "<none>")
+            .collect();
+        if !tags.is_empty() {
+            return clean_label(&tags.join(", "));
+        }
+        if !self.repo_digests.is_empty() {
+            return clean_label(&self.repo_digests.join(", "));
+        }
+        format!("unnamed image {}", short_ref(&self.id))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,18 +144,60 @@ pub struct ContainerItem {
     pub reason: String,
 }
 
+impl ContainerItem {
+    /// Human label: container name(s) with image and state, so a
+    /// person approving deletion sees *which* container it is.
+    pub fn display_label(&self) -> String {
+        let name = if self.names.is_empty() {
+            format!("container {}", short_ref(&self.id))
+        } else {
+            self.names.join(", ")
+        };
+        let mut detail = Vec::new();
+        if !self.image.is_empty() {
+            detail.push(self.image.clone());
+        }
+        if !self.state.is_empty() {
+            detail.push(self.state.clone());
+        }
+        if detail.is_empty() {
+            clean_label(&name)
+        } else {
+            clean_label(&format!("{name} ({})", detail.join(", ")))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VolumeItem {
     pub name: String,
     pub driver: String,
     pub mountpoint: String,
+    /// Docker labels as reported (`Labels`); empty when absent/null.
+    pub labels: BTreeMap<String, String>,
+    /// `com.docker.volume.anonymous` label present.
+    pub anonymous_label: bool,
+    /// Proven anonymous: anonymous label **and** lowercase 64-hex
+    /// name. Anything else is treated as named saved data.
     pub anonymous: bool,
-    /// `None` when Docker reports usage as unknown (-1).
+    /// `None` when Docker reports usage as unknown (-1/missing).
     pub size_bytes: Option<u64>,
-    /// Containers referencing the volume; -1 if not reported.
-    pub ref_count: i64,
+    /// Containers referencing the volume. `None` = not reported
+    /// (missing `UsageData`/`RefCount`, or negative): unknown,
+    /// therefore Check-first.
+    pub ref_count: Option<i64>,
     pub verdict: Verdict,
     pub reason: String,
+}
+
+impl VolumeItem {
+    pub fn display_label(&self) -> String {
+        if self.anonymous {
+            format!("unnamed saved data {}", short_ref(&self.name))
+        } else {
+            clean_label(&self.name)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,14 +205,45 @@ pub struct BuildCacheItem {
     pub id: String,
     pub cache_type: String,
     pub description: String,
-    pub in_use: bool,
-    pub shared: bool,
+    /// Parent record ids (`Parents`, or deprecated `Parent`).
+    pub parents: Vec<String>,
+    /// `None` = Docker did not report `InUse`: unknown, Check-first.
+    pub in_use: Option<bool>,
+    /// `None` = Docker did not report `Shared`: unknown, Check-first.
+    pub shared: Option<bool>,
     pub size_bytes: u64,
     pub created_at: Option<String>,
     pub last_used_at: Option<String>,
     pub usage_count: u64,
     pub verdict: Verdict,
     pub reason: String,
+}
+
+impl BuildCacheItem {
+    pub fn display_label(&self) -> String {
+        let description = self.description.trim();
+        clean_label(&if description.is_empty() {
+            format!(
+                "build leftover {} ({})",
+                short_ref(&self.id),
+                self.cache_type
+            )
+        } else {
+            format!(
+                "{description} ({}, {})",
+                self.cache_type,
+                short_ref(&self.id)
+            )
+        })
+    }
+
+    /// `exec.cachemount` records are saved build cache folders
+    /// (`RUN --mount=type=cache`): deleting one can mean the next
+    /// build re-downloads/rebuilds what it held. Plain output must
+    /// say so, not call it a generic leftover.
+    pub fn is_cache_mount(&self) -> bool {
+        self.cache_type == "exec.cachemount"
+    }
 }
 
 /// The contract shared by CLI `--json` output and, later, the GUI.
@@ -329,8 +459,27 @@ pub fn docker_report_at(
     Ok(report)
 }
 
+/// Fresh full `/system/df` as a report (untruncated item lists), for
+/// Phase 3 re-proof immediately before a mutating call. Read-only:
+/// one GET. `endpoint`/`elapsed_ms` are filled like
+/// [`docker_report_at`]; daemon info is left empty (no `/version`
+/// call — re-proof needs object state, not daemon identity).
+pub(crate) fn system_df_report(endpoint: &DockerEndpoint) -> Result<DockerReport, DockerError> {
+    let started = Instant::now();
+    let df = http_get(endpoint, "/system/df")?;
+    let mut report =
+        report_from_json("{}", &df, usize::MAX).map_err(|message| DockerError::Parse {
+            endpoint: endpoint.label(),
+            message,
+        })?;
+    report.endpoint = endpoint.label();
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(report)
+}
+
 // ---------------------------------------------------------------------------
-// Transport: minimal synchronous HTTP/1.1 GET. No other method exists here.
+// Transport: minimal synchronous HTTP/1.1. GET for accounting/re-proof;
+// the four Phase 3 mutating calls go through `http_request` below.
 // ---------------------------------------------------------------------------
 
 trait ReadWrite: Read + Write {}
@@ -393,6 +542,29 @@ fn connect(endpoint: &DockerEndpoint) -> Result<Box<dyn ReadWrite>, DockerError>
 }
 
 fn http_get(endpoint: &DockerEndpoint, path: &str) -> Result<String, DockerError> {
+    let (status, body) = http_request(endpoint, "GET", path)?;
+    if status == 200 {
+        Ok(body)
+    } else {
+        Err(DockerError::Http {
+            endpoint: endpoint.label(),
+            status,
+            body: error_message(&body),
+        })
+    }
+}
+
+/// One HTTP request, returning `(status, body)` for any status the
+/// daemon answered with — callers of the mutating Phase 3 calls must
+/// distinguish 200/204 (done), 404 (already gone) and 409 (in use)
+/// themselves. Transport failures are `DockerError`. Crate-private:
+/// the only mutating requests that exist are built in
+/// `docker_reclaim`, never from user input.
+pub(crate) fn http_request(
+    endpoint: &DockerEndpoint,
+    method: &str,
+    path: &str,
+) -> Result<(u16, String), DockerError> {
     // Windows named pipes have no read/write timeout on a plain File
     // handle, and a wedged Docker Desktop would hang Tidyard forever.
     // Run the exchange on a worker thread with a hard deadline. On
@@ -403,11 +575,12 @@ fn http_get(endpoint: &DockerEndpoint, path: &str) -> Result<String, DockerError
     #[cfg(windows)]
     if let DockerEndpoint::NamedPipe(_) = endpoint {
         let endpoint = endpoint.clone();
+        let method = method.to_string();
         let path = path.to_string();
         let label = endpoint.label();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(http_get_blocking(&endpoint, &path));
+            let _ = tx.send(http_request_blocking(&endpoint, &method, &path));
         });
         return match rx.recv_timeout(Duration::from_secs(120)) {
             Ok(result) => result,
@@ -420,14 +593,18 @@ fn http_get(endpoint: &DockerEndpoint, path: &str) -> Result<String, DockerError
             }),
         };
     }
-    http_get_blocking(endpoint, path)
+    http_request_blocking(endpoint, method, path)
 }
 
-fn http_get_blocking(endpoint: &DockerEndpoint, path: &str) -> Result<String, DockerError> {
+fn http_request_blocking(
+    endpoint: &DockerEndpoint,
+    method: &str,
+    path: &str,
+) -> Result<(u16, String), DockerError> {
     let label = endpoint.label();
     let mut stream = connect(endpoint)?;
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: docker\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: docker\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
@@ -442,30 +619,26 @@ fn http_get_blocking(endpoint: &DockerEndpoint, path: &str) -> Result<String, Do
             endpoint: label.clone(),
             source,
         })?;
-    parse_http_response(&raw).map_err(|err| match err {
-        HttpParseError::Status(status, body) => DockerError::Http {
-            endpoint: label.clone(),
-            status,
-            body,
-        },
-        HttpParseError::Malformed(message) => DockerError::Parse {
-            endpoint: label.clone(),
-            message,
-        },
+    parse_http_response(&raw).map_err(|message| DockerError::Parse {
+        endpoint: label.clone(),
+        message,
     })
 }
 
-enum HttpParseError {
-    Status(u16, String),
-    Malformed(String),
+/// Engine API errors are JSON like `{"message":"..."}`; surface the
+/// message if present, else the raw body, truncated.
+pub(crate) fn error_message(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("message")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| body.chars().take(300).collect())
 }
 
 /// Parse a complete HTTP/1.1 response (status, headers, body) where the
 /// body is framed by Content-Length, chunked encoding, or connection
 /// close — the three shapes the Engine API / proxies produce.
-fn parse_http_response(raw: &[u8]) -> Result<String, HttpParseError> {
-    let split = find_subslice(raw, b"\r\n\r\n")
-        .ok_or_else(|| HttpParseError::Malformed("no header terminator".into()))?;
+fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
+    let split = find_subslice(raw, b"\r\n\r\n").ok_or("no header terminator".to_string())?;
     let head = String::from_utf8_lossy(&raw[..split]);
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or_default();
@@ -473,7 +646,7 @@ fn parse_http_response(raw: &[u8]) -> Result<String, HttpParseError> {
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| HttpParseError::Malformed(format!("bad status line {status_line:?}")))?;
+        .ok_or_else(|| format!("bad status line {status_line:?}"))?;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     for line in lines {
@@ -495,33 +668,23 @@ fn parse_http_response(raw: &[u8]) -> Result<String, HttpParseError> {
         body.to_vec()
     };
     let text = String::from_utf8_lossy(&decoded).into_owned();
-    if status != 200 {
-        // Engine API errors are JSON like {"message":"..."}; surface the
-        // message if present, else the raw body, truncated.
-        let message = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("message")?.as_str().map(str::to_string))
-            .unwrap_or_else(|| text.chars().take(300).collect());
-        return Err(HttpParseError::Status(status, message));
-    }
-    Ok(text)
+    Ok((status, text))
 }
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, HttpParseError> {
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut rest = body;
     loop {
-        let line_end = find_subslice(rest, b"\r\n")
-            .ok_or_else(|| HttpParseError::Malformed("truncated chunk header".into()))?;
+        let line_end = find_subslice(rest, b"\r\n").ok_or("truncated chunk header".to_string())?;
         let size_str = String::from_utf8_lossy(&rest[..line_end]);
         let size = usize::from_str_radix(size_str.trim().split(';').next().unwrap_or(""), 16)
-            .map_err(|_| HttpParseError::Malformed(format!("bad chunk size {size_str:?}")))?;
+            .map_err(|_| format!("bad chunk size {size_str:?}"))?;
         rest = &rest[line_end + 2..];
         if size == 0 {
             return Ok(out);
         }
         if rest.len() < size {
-            return Err(HttpParseError::Malformed("truncated chunk body".into()));
+            return Err("truncated chunk body".to_string());
         }
         out.extend_from_slice(&rest[..size]);
         rest = &rest[size..];
@@ -566,10 +729,11 @@ struct RawSystemDf {
 struct RawImage {
     id: String,
     repo_tags: Option<Vec<String>>,
+    repo_digests: Option<Vec<String>>,
     created: i64,
     size: i64,
     shared_size: i64,
-    containers: i64,
+    containers: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -591,14 +755,15 @@ struct RawVolume {
     name: String,
     driver: String,
     mountpoint: String,
+    labels: Option<BTreeMap<String, String>>,
     usage_data: Option<RawVolumeUsage>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 struct RawVolumeUsage {
-    size: i64,
-    ref_count: i64,
+    size: Option<i64>,
+    ref_count: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -609,8 +774,10 @@ struct RawBuildCache {
     #[serde(rename = "Type")]
     cache_type: String,
     description: String,
-    in_use: bool,
-    shared: bool,
+    parents: Option<Vec<String>>,
+    parent: Option<String>,
+    in_use: Option<bool>,
+    shared: Option<bool>,
     size: i64,
     created_at: Option<String>,
     last_used_at: Option<String>,
@@ -649,7 +816,10 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
 
     let image_totals = TypeTotals {
         total: images.len() as u64,
-        active: images.iter().filter(|i| i.containers > 0).count() as u64,
+        active: images
+            .iter()
+            .filter(|i| matches!(i.containers, Some(n) if n > 0))
+            .count() as u64,
         // Docker's own headline number: total layer bytes on disk.
         size_bytes: if df.layers_size > 0 {
             non_negative(df.layers_size)
@@ -660,7 +830,7 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
         // removes only the dangling subset by default; `-a` takes all.
         reclaimable_bytes: images
             .iter()
-            .filter(|i| i.containers == 0)
+            .filter(|i| i.containers == Some(0))
             .map(|i| i.unique_bytes)
             .sum(),
     };
@@ -679,7 +849,10 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
     };
     let volume_totals = TypeTotals {
         total: volumes.len() as u64,
-        active: volumes.iter().filter(|v| v.ref_count > 0).count() as u64,
+        active: volumes
+            .iter()
+            .filter(|v| matches!(v.ref_count, Some(n) if n > 0))
+            .count() as u64,
         size_bytes: volumes.iter().filter_map(|v| v.size_bytes).sum(),
         // Only anonymous, unreferenced volumes count as reclaimable.
         // Named volumes are never auto-deleted (MVP non-goal), so their
@@ -692,7 +865,10 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
     };
     let cache_totals = TypeTotals {
         total: build_cache.len() as u64,
-        active: build_cache.iter().filter(|c| c.in_use).count() as u64,
+        active: build_cache
+            .iter()
+            .filter(|c| c.in_use == Some(true))
+            .count() as u64,
         size_bytes: build_cache.iter().map(|c| c.size_bytes).sum(),
         // Phase C: align with `docker system df`. A cache record with
         // `Shared: true` is also referenced by image layers, so
@@ -702,7 +878,7 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
         // 14.19GB; df reclaimable 10.82GB, not the full total.
         reclaimable_bytes: build_cache
             .iter()
-            .filter(|c| !c.in_use && !c.shared)
+            .filter(|c| c.in_use == Some(false) && c.shared == Some(false))
             .map(|c| c.size_bytes)
             .sum(),
     };
@@ -737,7 +913,10 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
              so actually freed bytes can differ from the sum shown."
                 .to_string(),
             "Named volumes are never auto-deleted; their bytes are excluded \
-             from reclaimable totals even when unreferenced."
+             from reclaimable totals even when unreferenced. Only volumes \
+             Docker marks anonymous (com.docker.volume.anonymous label, \
+             Engine 23+) with a lowercase 64-hex name count as unnamed; \
+             older unlabelled volumes stay Check-first."
                 .to_string(),
             "On Docker Desktop / WSL2, reclaiming inside Docker does not \
              shrink the VM disk image (vhdx) on the host — that needs a \
@@ -748,56 +927,70 @@ fn build_report(version: RawVersion, df: RawSystemDf, top_n: usize) -> DockerRep
              free those bytes while the images exist — matching \
              `docker system df`."
                 .to_string(),
-            "Labels are read-only advice (Spike 2); Tidyard deletes nothing.".to_string(),
+            "Labels are read-only advice here; cleaning Docker is a separate, explicitly confirmed step (`tidyard clean --docker`).".to_string(),
         ],
         elapsed_ms: 0,
     }
 }
 
-fn is_dangling(tags: &[String]) -> bool {
-    tags.is_empty()
-        || tags
-            .iter()
-            .all(|t| t == "<none>:<none>" || t == "<none>" || t.is_empty())
+fn meaningful_refs(refs: &[String]) -> Vec<String> {
+    refs.iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty() && r != "<none>:<none>" && r != "<none>" && r != "<none>@<none>")
+        .collect()
+}
+
+/// Dangling means no name at all: no meaningful tag **and** no
+/// meaningful digest reference. An untagged image still referenced
+/// by `RepoDigests` is named by content and stays Check-first.
+fn is_dangling(tags: &[String], repo_digests: &[String]) -> bool {
+    meaningful_refs(tags).is_empty() && meaningful_refs(repo_digests).is_empty()
+}
+
+fn known_count(value: Option<i64>) -> Option<i64> {
+    value.filter(|n| *n >= 0)
 }
 
 fn image_item(raw: &RawImage) -> ImageItem {
     let tags = raw.repo_tags.clone().unwrap_or_default();
-    let dangling = is_dangling(&tags);
+    let repo_digests = meaningful_refs(&raw.repo_digests.clone().unwrap_or_default());
+    let dangling = is_dangling(&tags, &repo_digests);
+    let containers = known_count(raw.containers);
     let size = non_negative(raw.size);
     let shared = non_negative(raw.shared_size);
-    let (verdict, reason) = if raw.containers > 0 {
-        (
-            Verdict::KeepActive,
-            format!("used by {} container(s)", raw.containers),
-        )
-    } else if raw.containers < 0 {
-        (
+    let (verdict, reason) = match containers {
+        Some(n) if n > 0 => (Verdict::KeepActive, format!("used by {n} container(s)")),
+        None => (
             Verdict::NeedsDecision,
             "Docker did not report container usage; unknown = unsafe".to_string(),
-        )
-    } else if dangling {
-        (
+        ),
+        Some(_) if dangling => (
             Verdict::Remove,
-            "dangling image (no tag), no container uses it".to_string(),
-        )
-    } else {
-        (
+            "dangling image (no tag or digest reference), no container uses it".to_string(),
+        ),
+        Some(_) if meaningful_refs(&tags).is_empty() => (
+            Verdict::NeedsDecision,
+            "image has no tag but is still referenced by digest; not dangling — \
+             a human decides"
+                .to_string(),
+        ),
+        Some(_) => (
             Verdict::NeedsDecision,
             "tagged image not used by any container; may be a pulled base \
              image — age/last-use policy decides"
                 .to_string(),
-        )
+        ),
     };
     ImageItem {
         id: raw.id.clone(),
         tags,
+        repo_digests,
         dangling,
         created_unix: raw.created,
         size_bytes: size,
         shared_bytes: shared,
         unique_bytes: size.saturating_sub(shared),
-        containers: raw.containers,
+        containers,
         verdict,
         reason,
     }
@@ -844,50 +1037,71 @@ fn container_item(raw: &RawContainer) -> ContainerItem {
     }
 }
 
-/// Anonymous volumes get a 64-char hex name from Docker; anything else
-/// was named by a human/compose file and may hold wanted data.
-fn is_anonymous_volume(name: &str) -> bool {
-    name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit())
+/// Shape half of anonymous proof: Docker generates lowercase 64-hex
+/// names for unnamed volumes. Uppercase or any other shape was
+/// named by a human/compose file and may hold wanted data. Shape
+/// alone is never enough — see [`is_anonymous_volume`].
+pub(crate) fn is_anonymous_volume_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// Proven anonymous: the `com.docker.volume.anonymous` label Docker
+/// sets on unnamed volumes (Engine 23 / API 1.42+) **and** a
+/// lowercase 64-hex name. A hand-named 64-hex volume has no label;
+/// a pre-23 anonymous volume has no label either. Both stay
+/// Check-first and are never deleted.
+pub(crate) fn is_anonymous_volume(name: &str, labels: &BTreeMap<String, String>) -> bool {
+    is_anonymous_volume_name(name) && labels.contains_key(ANONYMOUS_VOLUME_LABEL)
 }
 
 fn volume_item(raw: &RawVolume) -> VolumeItem {
-    let anonymous = is_anonymous_volume(&raw.name);
+    let labels = raw.labels.clone().unwrap_or_default();
+    let anonymous_label = labels.contains_key(ANONYMOUS_VOLUME_LABEL);
+    let anonymous = is_anonymous_volume(&raw.name, &labels);
     let (size_bytes, ref_count) = match &raw.usage_data {
         Some(usage) => (
-            if usage.size >= 0 {
-                Some(non_negative(usage.size))
-            } else {
-                None
-            },
-            usage.ref_count,
+            usage.size.filter(|n| *n >= 0).map(non_negative),
+            known_count(usage.ref_count),
         ),
-        None => (None, -1),
+        None => (None, None),
     };
-    let (verdict, reason) = if ref_count > 0 {
-        (
+    let (verdict, reason) = match ref_count {
+        Some(n) if n > 0 => (
             Verdict::KeepActive,
-            format!("referenced by {ref_count} container(s)"),
-        )
-    } else if !anonymous {
-        (
-            Verdict::NeedsDecision,
-            "named volume: never auto-deleted, a human decides".to_string(),
-        )
-    } else if ref_count == 0 {
-        (
+            format!("referenced by {n} container(s)"),
+        ),
+        _ if !anonymous => {
+            let reason = if is_anonymous_volume_name(&raw.name) {
+                "volume name looks anonymous but Docker does not mark it \
+                 anonymous (no com.docker.volume.anonymous label; pre-23 \
+                 volumes and hand-named hex volumes look like this): \
+                 never auto-deleted, a human decides"
+                    .to_string()
+            } else {
+                "named volume: never auto-deleted, a human decides".to_string()
+            };
+            (Verdict::NeedsDecision, reason)
+        }
+        Some(0) => (
             Verdict::Remove,
-            "anonymous volume, no container references it".to_string(),
-        )
-    } else {
-        (
+            "anonymous volume (Docker-labelled, lowercase 64-hex name), \
+             no container references it"
+                .to_string(),
+        ),
+        _ => (
             Verdict::NeedsDecision,
             "Docker did not report volume references; unknown = unsafe".to_string(),
-        )
+        ),
     };
     VolumeItem {
         name: raw.name.clone(),
         driver: raw.driver.clone(),
         mountpoint: raw.mountpoint.clone(),
+        labels,
+        anonymous_label,
         anonymous,
         size_bytes,
         ref_count,
@@ -897,28 +1111,44 @@ fn volume_item(raw: &RawVolume) -> VolumeItem {
 }
 
 fn build_cache_item(raw: &RawBuildCache) -> BuildCacheItem {
-    let (verdict, reason) = if raw.in_use {
-        (Verdict::KeepActive, "build cache in use".to_string())
-    } else if raw.shared {
-        // Shared with image layers: prune would not free these bytes
-        // while the referencing images exist (Phase C, matches
-        // `docker system df` reclaimable). Never planned as reclaim.
-        (
-            Verdict::NeedsDecision,
-            "unused but shared with image layers — builder prune would \
-             not free these bytes while those images exist"
-                .to_string(),
-        )
-    } else {
-        (
+    let (verdict, reason) = match (raw.in_use, raw.shared) {
+        (Some(true), _) => (Verdict::KeepActive, "build cache in use".to_string()),
+        (_, Some(true)) => {
+            // Shared with image layers: prune would not free these
+            // bytes while the referencing images exist (Phase C,
+            // matches `docker system df` reclaimable). Never
+            // planned as reclaim.
+            (
+                Verdict::NeedsDecision,
+                "unused but shared with image layers — builder prune would \
+                 not free these bytes while those images exist"
+                    .to_string(),
+            )
+        }
+        (Some(false), Some(false)) => (
             Verdict::Remove,
             "unused build cache; age/last-use policy applies at plan time".to_string(),
-        )
+        ),
+        _ => (
+            Verdict::NeedsDecision,
+            "Docker did not report whether this build cache is in use/shared; \
+             unknown = unsafe"
+                .to_string(),
+        ),
     };
+    let mut parents = raw.parents.clone().unwrap_or_default();
+    if parents.is_empty() {
+        if let Some(parent) = &raw.parent {
+            if !parent.is_empty() {
+                parents.push(parent.clone());
+            }
+        }
+    }
     BuildCacheItem {
         id: raw.id.clone(),
         cache_type: raw.cache_type.clone(),
         description: raw.description.clone(),
+        parents,
         in_use: raw.in_use,
         shared: raw.shared,
         size_bytes: non_negative(raw.size),

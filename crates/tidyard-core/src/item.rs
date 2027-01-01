@@ -113,6 +113,34 @@ pub struct Item {
     pub evidence: Vec<Evidence>,
     /// Last-use hint (dir mtime / last commit), unix seconds.
     pub last_used_at_unix: Option<i64>,
+    /// Newest file modification time inside this item, unix
+    /// seconds (Phase 7 signal 2). `None` = unknown / no files /
+    /// not a filesystem item. Evidence for recent activity; a
+    /// verdict input only when D7
+    /// (`recent_activity_blocks_remove`) is on, and then only to
+    /// downgrade REMOVE to Check first. Not persisted as a
+    /// history column (reasons/evidence are); history-loaded
+    /// items carry `None` here.
+    #[serde(default)]
+    pub newest_file_mtime_unix: Option<i64>,
+    /// Agent whose session files matched this item's project
+    /// (Phase 7 signal 3, e.g. "claude"), when a matched signal
+    /// exists. Names/mtimes only — contents never read.
+    /// Newest file mtime in the owning worktree/project
+    /// (Phase 7 review H1), set by the classifier from the
+    /// owner item so D7 owner activity survives into
+    /// `check_first_offered` — a build dir whose own files are
+    /// old is still recent when its project changed. `None` =
+    /// no owner / unknown.
+    #[serde(default)]
+    pub owner_newest_file_mtime_unix: Option<i64>,
+    #[serde(default)]
+    pub agent_session_agent: Option<String>,
+    /// Newest matched session-file mtime for this item's
+    /// project, unix seconds. Same D7 rule as
+    /// `newest_file_mtime_unix`.
+    #[serde(default)]
+    pub agent_session_mtime_unix: Option<i64>,
     /// False for container items (a worktree whose constituent dirs are
     /// already counted as leaf items) so totals never double-count.
     pub counts_toward_totals: bool,
@@ -135,6 +163,10 @@ impl Item {
             reasons: Vec::new(),
             evidence: Vec::new(),
             last_used_at_unix: None,
+            newest_file_mtime_unix: None,
+            owner_newest_file_mtime_unix: None,
+            agent_session_agent: None,
+            agent_session_mtime_unix: None,
             counts_toward_totals: true,
         }
     }
@@ -204,6 +236,10 @@ pub fn items_from_scan(report: &ScanReport, project: Option<&str>) -> Vec<Item> 
             item.project = project.map(str::to_string);
             item.apparent_bytes = c.apparent_bytes;
             item.allocated_bytes = c.allocated_bytes;
+            // Per-category newest (L3), never the whole-root
+            // total: another category's fresh file must not
+            // make this category look recently active.
+            item.newest_file_mtime_unix = c.newest_file_mtime_unix;
             item.reasons
                 .push("category accounting only — safety classification is Phase 3".to_string());
             item.evidence.push(Evidence::unknown(
@@ -224,7 +260,7 @@ pub fn items_from_docker(report: &DockerReport) -> Vec<Item> {
         let name = if img.dangling {
             "<dangling>".to_string()
         } else {
-            img.tags.join(", ")
+            img.display_label()
         };
         let mut item = Item::new(
             format!("docker:image:{}", img.id),
@@ -241,8 +277,8 @@ pub fn items_from_docker(report: &DockerReport) -> Vec<Item> {
         item.evidence.push(Evidence::pass(
             "docker",
             format!(
-                "unique {} of {} total (shared layers excluded)",
-                img.unique_bytes, img.size_bytes
+                "unique {} of {} total (shared layers excluded); containers={:?};                  tags={:?}; repo_digests={:?}",
+                img.unique_bytes, img.size_bytes, img.containers, img.tags, img.repo_digests
             ),
         ));
         items.push(item);
@@ -260,8 +296,10 @@ pub fn items_from_docker(report: &DockerReport) -> Vec<Item> {
         }
         item.verdict = c.verdict;
         item.reasons.push(c.reason.clone());
-        item.evidence
-            .push(Evidence::pass("docker", format!("state: {}", c.state)));
+        item.evidence.push(Evidence::pass(
+            "docker",
+            format!("state: {}; display_label: {}", c.state, c.display_label()),
+        ));
         items.push(item);
     }
     for v in &report.top_volumes {
@@ -277,10 +315,30 @@ pub fn items_from_docker(report: &DockerReport) -> Vec<Item> {
         }
         item.verdict = v.verdict;
         item.reasons.push(v.reason.clone());
-        item.evidence.push(if v.size_bytes.is_some() {
-            Evidence::pass("docker", format!("ref_count {}", v.ref_count))
+        item.evidence.push(if v.anonymous {
+            Evidence::pass(
+                "docker-volume-anonymous",
+                "com.docker.volume.anonymous label present and lowercase 64-hex name",
+            )
         } else {
-            Evidence::unknown("docker", "volume size unknown (-1 from daemon)")
+            Evidence::fail(
+                "docker-volume-anonymous",
+                format!(
+                    "not proven anonymous (anonymous_label={}, labels={:?})",
+                    v.anonymous_label,
+                    v.labels.keys().collect::<Vec<_>>()
+                ),
+            )
+        });
+        item.evidence.push(match (v.size_bytes, v.ref_count) {
+            (Some(_), Some(refs)) => Evidence::pass("docker", format!("ref_count {refs}")),
+            _ => Evidence::unknown(
+                "docker",
+                format!(
+                    "volume size/ref_count unknown (size={:?}, ref_count={:?})",
+                    v.size_bytes, v.ref_count
+                ),
+            ),
         });
         items.push(item);
     }
@@ -300,9 +358,11 @@ pub fn items_from_docker(report: &DockerReport) -> Vec<Item> {
         item.evidence.push(Evidence::pass(
             "docker",
             format!(
-                "in_use={} shared={} last_used={}",
+                "in_use={:?} shared={:?} type={} description={:?} last_used={}",
                 cache.in_use,
                 cache.shared,
+                cache.cache_type,
+                cache.description,
                 cache.last_used_at.as_deref().unwrap_or("unknown")
             ),
         ));
@@ -348,7 +408,16 @@ pub fn items_from_worktrees(report: &WorktreesReport) -> Vec<Item> {
                     detail: c.detail.clone(),
                 })
                 .collect();
+            // The classifier's owner gate for build dirs needs to
+            // know main vs linked separately from the removal
+            // verdict (main is never REMOVE, but a clean main
+            // worktree's build dirs may still be cleaned — P2-8).
+            item.evidence.push(Evidence::pass(
+                "worktree-kind",
+                if w.is_main { "main" } else { "linked" },
+            ));
             item.last_used_at_unix = w.head_time_unix;
+            item.newest_file_mtime_unix = w.newest_file_mtime_unix;
             item.counts_toward_totals = false;
             item
         })
@@ -371,6 +440,7 @@ mod tests {
                 files: 3,
                 apparent_bytes: 100,
                 allocated_bytes: 120,
+                newest_file_mtime_unix: Some(42),
             }],
             top_dirs: vec![],
             top_files: vec![],

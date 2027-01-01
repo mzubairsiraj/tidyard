@@ -85,21 +85,25 @@ fn fixture_safety_labels() {
     let anon = report.top_volumes.iter().find(|v| v.anonymous).unwrap();
     assert_eq!(anon.verdict, Verdict::Remove);
 
-    let in_use = report.top_build_cache.iter().find(|c| c.in_use).unwrap();
+    let in_use = report
+        .top_build_cache
+        .iter()
+        .find(|c| c.in_use == Some(true))
+        .unwrap();
     assert_eq!(in_use.verdict, Verdict::KeepActive);
     // Unused + Shared => NEEDS-DECISION (prune frees nothing while the
     // referencing images exist); unused + unshared => REMOVE.
     let shared = report
         .top_build_cache
         .iter()
-        .find(|c| !c.in_use && c.shared)
+        .find(|c| c.in_use == Some(false) && c.shared == Some(true))
         .unwrap();
     assert_eq!(shared.verdict, Verdict::NeedsDecision);
     assert!(shared.reason.contains("shared"));
     let unshared = report
         .top_build_cache
         .iter()
-        .find(|c| !c.in_use && !c.shared)
+        .find(|c| c.in_use == Some(false) && c.shared == Some(false))
         .unwrap();
     assert_eq!(unshared.verdict, Verdict::Remove);
 }
@@ -131,10 +135,14 @@ fn unknown_usage_is_needs_decision_not_remove() {
       "Images": [{"Id": "sha256:x", "RepoTags": ["<none>:<none>"],
                   "Created": 1, "Size": 10, "SharedSize": 0, "Containers": -1}],
       "Volumes": [{"Name": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                   "Driver": "local", "Mountpoint": "/x"}]}"#;
+                   "Driver": "local", "Mountpoint": "/x",
+                   "Labels": {"com.docker.volume.anonymous": ""}}]}"#;
     let report = report_from_json(VERSION, df, 20).unwrap();
     assert_eq!(report.top_images[0].verdict, Verdict::NeedsDecision);
+    assert_eq!(report.top_images[0].containers, None);
     assert_eq!(report.top_volumes[0].verdict, Verdict::NeedsDecision);
+    assert_eq!(report.top_volumes[0].ref_count, None);
+    assert!(report.top_volumes[0].anonymous);
     assert_eq!(report.top_volumes[0].size_bytes, None);
     assert_eq!(report.images.reclaimable_bytes, 0);
     assert_eq!(report.volumes.reclaimable_bytes, 0);
@@ -240,4 +248,116 @@ fn mock_daemon_over_unix_socket() {
         requests.iter().all(|r| r.starts_with("GET ")),
         "read-only: only GET requests may be sent: {requests:?}"
     );
+}
+
+#[test]
+fn anonymous_volume_needs_label_and_lowercase_hex() {
+    // H1: shape alone is not proof. Hand-named lowercase hex,
+    // uppercase hex with the label, and a compose-labelled volume
+    // are all Check-first; only label + lowercase 64-hex is Safe.
+    let lower = "a".repeat(64);
+    let upper = "A".repeat(64);
+    let labelled = "b".repeat(64);
+    let df = serde_json::json!({
+        "LayersSize": 0,
+        "Volumes": [
+            {"Name": lower, "Driver": "local", "Mountpoint": "/v/a",
+             "Labels": {}, "UsageData": {"Size": 10, "RefCount": 0}},
+            {"Name": upper, "Driver": "local", "Mountpoint": "/v/b",
+             "Labels": {"com.docker.volume.anonymous": ""},
+             "UsageData": {"Size": 10, "RefCount": 0}},
+            {"Name": "myapp_pgdata", "Driver": "local", "Mountpoint": "/v/c",
+             "Labels": {"com.docker.compose.project": "myapp",
+                        "com.docker.compose.volume": "pgdata"},
+             "UsageData": {"Size": 10, "RefCount": 0}},
+            {"Name": labelled, "Driver": "local", "Mountpoint": "/v/d",
+             "Labels": {"com.docker.volume.anonymous": ""},
+             "UsageData": {"Size": 10, "RefCount": 0}},
+        ],
+    })
+    .to_string();
+    let report = report_from_json(VERSION, &df, 20).unwrap();
+    let by_name = |name: &str| report.top_volumes.iter().find(|v| v.name == name).unwrap();
+    assert_eq!(by_name(&lower).verdict, Verdict::NeedsDecision);
+    assert!(!by_name(&lower).anonymous && !by_name(&lower).anonymous_label);
+    assert!(by_name(&lower).reason.contains("pre-23"));
+    assert_eq!(by_name(&upper).verdict, Verdict::NeedsDecision);
+    assert!(!by_name(&upper).anonymous && by_name(&upper).anonymous_label);
+    assert_eq!(by_name("myapp_pgdata").verdict, Verdict::NeedsDecision);
+    assert_eq!(by_name(&labelled).verdict, Verdict::Remove);
+    assert!(by_name(&labelled).anonymous);
+    // Only the proven-anonymous volume counts as reclaimable.
+    assert_eq!(report.volumes.reclaimable_bytes, 10);
+}
+
+#[test]
+fn digest_referenced_image_is_not_dangling() {
+    // M1: no tag but a RepoDigests reference = named by content.
+    let df = serde_json::json!({
+        "LayersSize": 100,
+        "Images": [
+            {"Id": "sha256:aaaa", "RepoTags": ["<none>:<none>"],
+             "RepoDigests": ["myapp@sha256:bbbb"], "Created": 1,
+             "Size": 100, "SharedSize": 0, "Containers": 0},
+            {"Id": "sha256:cccc", "RepoTags": ["<none>:<none>"],
+             "RepoDigests": ["<none>@<none>"], "Created": 1,
+             "Size": 100, "SharedSize": 0, "Containers": 0},
+        ],
+    })
+    .to_string();
+    let report = report_from_json(VERSION, &df, 20).unwrap();
+    let digest_only = report
+        .top_images
+        .iter()
+        .find(|i| i.id == "sha256:aaaa")
+        .unwrap();
+    assert!(!digest_only.dangling);
+    assert_eq!(digest_only.verdict, Verdict::NeedsDecision);
+    assert_eq!(digest_only.display_label(), "myapp@sha256:bbbb");
+    let truly_dangling = report
+        .top_images
+        .iter()
+        .find(|i| i.id == "sha256:cccc")
+        .unwrap();
+    assert!(truly_dangling.dangling);
+    assert_eq!(truly_dangling.verdict, Verdict::Remove);
+    assert!(truly_dangling.repo_digests.is_empty());
+}
+
+#[test]
+fn missing_safety_fields_are_unknown_check_first() {
+    // M4: absent Containers / RefCount / InUse / Shared must not
+    // default to the safe value.
+    let df = serde_json::json!({
+        "LayersSize": 100,
+        "Images": [{"Id": "sha256:aaaa", "RepoTags": ["<none>:<none>"],
+                    "Created": 1, "Size": 100, "SharedSize": 0}],
+        "Volumes": [{"Name": "c".repeat(64), "Driver": "local",
+                     "Mountpoint": "/v/x",
+                     "Labels": {"com.docker.volume.anonymous": ""},
+                     "UsageData": {"Size": 10}}],
+        "BuildCache": [
+            {"ID": "cache-no-inuse", "Type": "regular", "Description": "x",
+             "Shared": false, "Size": 10, "UsageCount": 1},
+            {"ID": "cache-no-shared", "Type": "regular", "Description": "x",
+             "InUse": false, "Size": 10, "UsageCount": 1},
+            {"ID": "cache-known", "Type": "regular", "Description": "x",
+             "InUse": false, "Shared": false, "Size": 10, "UsageCount": 1},
+        ],
+    })
+    .to_string();
+    let report = report_from_json(VERSION, &df, 20).unwrap();
+    assert_eq!(report.top_images[0].containers, None);
+    assert_eq!(report.top_images[0].verdict, Verdict::NeedsDecision);
+    assert_eq!(report.top_volumes[0].ref_count, None);
+    assert_eq!(report.top_volumes[0].verdict, Verdict::NeedsDecision);
+    let by_id = |id: &str| report.top_build_cache.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(by_id("cache-no-inuse").in_use, None);
+    assert_eq!(by_id("cache-no-inuse").verdict, Verdict::NeedsDecision);
+    assert_eq!(by_id("cache-no-shared").shared, None);
+    assert_eq!(by_id("cache-no-shared").verdict, Verdict::NeedsDecision);
+    assert_eq!(by_id("cache-known").verdict, Verdict::Remove);
+    assert_eq!(report.build_cache.reclaimable_bytes, 10);
+    assert_eq!(report.images.reclaimable_bytes, 0);
+    assert_eq!(report.volumes.reclaimable_bytes, 0);
 }

@@ -1,1 +1,28 @@
-{"dependencies":{"@tanstack/react-virtual":"^3","@tauri-apps/api":"^2","react":"^19","react-dom":"^19"},"description":"Tidyard GUI — Tauri 2 shell with React + TypeScript frontend","devDependencies":{"@tauri-apps/cli":"^2","@types/react":"^19","@types/react-dom":"^19","@vitejs/plugin-react":"^4","typescript":"^5","vite":"^6"},"name":"tidyard-app","private":true,"scripts":{"build":"tsc --noEmit && vite build","dev":"vite","preview":"vite preview","tauri":"tauri"},"type":"module","version":"0.1.0"}
+{
+  "dependencies": {
+    "@tanstack/react-virtual": "^3",
+    "@tauri-apps/api": "^2",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "description": "Tidyard GUI — Tauri 2 shell with React + TypeScript frontend",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^4",
+    "typescript": "^5",
+    "vite": "^6"
+  },
+  "name": "tidyard-app",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

@@ -19,13 +19,17 @@ use crate::category::Category;
 use crate::config::{home_dir, OsKind};
 use crate::item::{Evidence, Item, Verdict};
 use crate::plan::Plan;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const HISTORY_SCHEMA_VERSION: i64 = 1;
+/// v1: scans/items/plans + empty audit/quarantine tables.
+/// v2 (v0.2 Phase 1): `quarantine.uid` (+ unique index) keys a DB row
+/// to its on-disk manifest; `audit.detail_json` holds the evidence
+/// snapshot / plain reason for an action.
+pub const HISTORY_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug)]
 pub enum HistoryError {
@@ -216,6 +220,25 @@ pub struct HistoryStore {
     path: PathBuf,
 }
 
+/// `file:…?immutable=1` URI for `path`, percent-encoding every
+/// byte that could be read as URI syntax (`?`, `#`, `%`, …).
+fn immutable_uri(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    let mut uri = String::from("file:");
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'.' | b'-' | b'_' | b'~' => {
+                uri.push(byte as char)
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
 impl HistoryStore {
     pub fn open_default() -> Result<HistoryStore, HistoryError> {
         HistoryStore::open(&history_db_path()?)
@@ -237,6 +260,59 @@ impl HistoryStore {
         };
         store.init()?;
         Ok(store)
+    }
+
+    /// Open an existing DB strictly read-only: no parent-dir or
+    /// file creation, no WAL switch, no migration. For status
+    /// surfaces (the tray) that must never write — a missing,
+    /// older-schema or unreadable DB is an error the caller
+    /// renders as "unknown", and the next real open migrates it.
+    /// `query_only` is belt-and-braces on top of the open flags.
+    pub fn open_read_only(path: &Path) -> Result<HistoryStore, HistoryError> {
+        // A plain read-only open of a WAL database still creates
+        // `-shm`/`-wal` sidecars. When no WAL content is pending
+        // (the normal case: the last writer checkpointed on
+        // close), `immutable=1` reads the main file only and
+        // creates nothing. With pending WAL content, correctness
+        // wins and the ordinary read-only open replays it.
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let wal_pending = std::fs::metadata(&wal)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false);
+        let conn = if wal_pending {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        } else {
+            Connection::open_with_flags(
+                immutable_uri(path),
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )
+        }
+        .map_err(|e| sql_err(path, e))?;
+        conn.execute_batch("PRAGMA query_only=ON;")
+            .map_err(|e| sql_err(path, e))?;
+        // A garbage file only fails on first read; probe the
+        // schema version so callers learn that here, and refuse a
+        // newer schema exactly like the read-write open does.
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| sql_err(path, e))?;
+        if version > HISTORY_SCHEMA_VERSION {
+            return Err(HistoryError::Corrupt {
+                path: path.to_path_buf(),
+                message: format!(
+                    "schema version {version} is newer than this build supports ({HISTORY_SCHEMA_VERSION})"
+                ),
+            });
+        }
+        Ok(HistoryStore {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -333,7 +409,53 @@ impl HistoryStore {
                 )
                 .map_err(|e| sql_err(&path, e))?;
         }
+        if version < 2 {
+            // v0.2 Phase 1: key quarantine rows to manifests, give
+            // audit rows room for an evidence snapshot. Guarded by
+            // column checks so a half-applied migration re-runs safely.
+            for (table, column, ddl) in [
+                (
+                    "quarantine",
+                    "uid",
+                    "ALTER TABLE quarantine ADD COLUMN uid TEXT",
+                ),
+                (
+                    "audit",
+                    "detail_json",
+                    "ALTER TABLE audit ADD COLUMN detail_json TEXT",
+                ),
+            ] {
+                if !self.column_exists(table, column)? {
+                    self.conn
+                        .execute_batch(ddl)
+                        .map_err(|e| sql_err(&path, e))?;
+                }
+            }
+            self.conn
+                .execute_batch(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_quarantine_uid
+                     ON quarantine(uid) WHERE uid IS NOT NULL;
+                     PRAGMA user_version = 2;",
+                )
+                .map_err(|e| sql_err(&path, e))?;
+        }
         Ok(())
+    }
+
+    fn column_exists(&self, table: &str, column: &str) -> Result<bool, HistoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| sql_err(&self.path, e))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| sql_err(&self.path, e))?;
+        for name in names {
+            if name.map_err(|e| sql_err(&self.path, e))? == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Persist a snapshot (and optionally its dry-run plan) atomically.
@@ -586,6 +708,13 @@ impl HistoryStore {
                 reasons,
                 evidence,
                 last_used_at_unix: last_used_at,
+                // Phase 7 activity fields are not history columns;
+                // the reasons/evidence snapshot above preserves
+                // what was shown at scan time.
+                newest_file_mtime_unix: None,
+                owner_newest_file_mtime_unix: None,
+                agent_session_agent: None,
+                agent_session_mtime_unix: None,
                 counts_toward_totals: counts != 0,
             });
         }
@@ -598,6 +727,385 @@ impl HistoryStore {
             totals: meta.totals,
             items,
         })
+    }
+}
+
+// ------------------------------------------------- audit + quarantine
+//
+// v0.2 Phase 1: the audit table is the user-visible history of every
+// mutating action (success, skip, refusal, failure); the quarantine
+// table mirrors on-disk manifests, which remain the source of truth
+// (see quarantine.rs). Rows here are written by the quarantine engine.
+
+/// One audit-log row: what happened, when, to what, with what result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub at_unix: i64,
+    /// e.g. "quarantine", "restore", "purge", "purge-expired",
+    /// "cleanup", "recover", "rebuild-db".
+    pub action: String,
+    /// Original path (or quarantine uid for store-level actions).
+    pub target: String,
+    pub verdict_at_action: Option<String>,
+    pub bytes_freed: Option<i64>,
+    /// "ok" | "skipped" | "refused" | "failed" (+ plain reason in detail).
+    pub result: Option<String>,
+    /// JSON evidence snapshot / reason detail, when present.
+    pub detail_json: Option<String>,
+}
+
+/// DB mirror of one quarantine manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuarantineRow {
+    pub id: i64,
+    /// Manifest uid (schema v2); `None` only for pre-v2 rows.
+    pub uid: Option<String>,
+    pub created_at_unix: i64,
+    pub original_path: String,
+    pub quarantine_path: String,
+    pub manifest_json: String,
+    pub expires_at_unix: Option<i64>,
+    /// "active" | "incomplete" | "restored" | "purged".
+    pub status: String,
+}
+
+impl HistoryStore {
+    /// Append one audit row. Every mutating reclaim action calls this,
+    /// including skips/refusals/failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit(
+        &mut self,
+        at_unix: i64,
+        action: &str,
+        target: &str,
+        verdict_at_action: Option<&str>,
+        bytes_freed: Option<i64>,
+        result: &str,
+        detail_json: Option<&str>,
+    ) -> Result<i64, HistoryError> {
+        self.conn
+            .execute(
+                "INSERT INTO audit (at, action, target, verdict_at_action,
+                    bytes_freed, result, detail_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    at_unix,
+                    action,
+                    target,
+                    verdict_at_action,
+                    bytes_freed,
+                    result,
+                    detail_json
+                ],
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Most recent audit rows first.
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditRow>, HistoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, at, action, target, verdict_at_action, bytes_freed,
+                        result, detail_json
+                 FROM audit ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(AuditRow {
+                    id: row.get(0)?,
+                    at_unix: row.get(1)?,
+                    action: row.get(2)?,
+                    target: row.get(3)?,
+                    verdict_at_action: row.get(4)?,
+                    bytes_freed: row.get(5)?,
+                    result: row.get(6)?,
+                    detail_json: row.get(7)?,
+                })
+            })
+            .map_err(|e| sql_err(&self.path, e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| sql_err(&self.path, e))?);
+        }
+        Ok(out)
+    }
+
+    /// Total audit rows, so capped history views can disclose the
+    /// cap instead of looking complete.
+    pub fn audit_count(&self) -> Result<u64, HistoryError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Insert or replace the mirror row for one manifest uid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_quarantine_row(
+        &mut self,
+        uid: &str,
+        created_at_unix: i64,
+        original_path: &str,
+        quarantine_path: &str,
+        manifest_json: &str,
+        expires_at_unix: Option<i64>,
+        status: &str,
+    ) -> Result<(), HistoryError> {
+        self.conn
+            .execute(
+                "INSERT INTO quarantine (uid, created_at, original_path,
+                    quarantine_path, manifest_json, expires_at, status)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(uid) WHERE uid IS NOT NULL DO UPDATE SET
+                    created_at=excluded.created_at,
+                    original_path=excluded.original_path,
+                    quarantine_path=excluded.quarantine_path,
+                    manifest_json=excluded.manifest_json,
+                    expires_at=excluded.expires_at,
+                    status=excluded.status",
+                params![
+                    uid,
+                    created_at_unix,
+                    original_path,
+                    quarantine_path,
+                    manifest_json,
+                    expires_at_unix,
+                    status
+                ],
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(())
+    }
+
+    pub fn set_quarantine_status(&mut self, uid: &str, status: &str) -> Result<(), HistoryError> {
+        self.conn
+            .execute(
+                "UPDATE quarantine SET status=?2 WHERE uid=?1",
+                params![uid, status],
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(())
+    }
+
+    pub fn delete_quarantine_row(&mut self, uid: &str) -> Result<(), HistoryError> {
+        self.conn
+            .execute("DELETE FROM quarantine WHERE uid=?1", params![uid])
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(())
+    }
+
+    /// Count of cleaned items still put-back-able. Works on a
+    /// v1 schema too (no `uid` column needed), so a read-only
+    /// tray open of an unmigrated DB still answers honestly.
+    pub fn count_active_quarantine_rows(&self) -> Result<u64, HistoryError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM quarantine WHERE status='active'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn list_quarantine_rows(&self) -> Result<Vec<QuarantineRow>, HistoryError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, uid, created_at, original_path, quarantine_path,
+                        manifest_json, expires_at, status
+                 FROM quarantine ORDER BY id",
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(QuarantineRow {
+                    id: row.get(0)?,
+                    uid: row.get(1)?,
+                    created_at_unix: row.get(2)?,
+                    original_path: row.get(3)?,
+                    quarantine_path: row.get(4)?,
+                    manifest_json: row.get(5)?,
+                    expires_at_unix: row.get(6)?,
+                    status: row.get(7)?,
+                })
+            })
+            .map_err(|e| sql_err(&self.path, e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| sql_err(&self.path, e))?);
+        }
+        Ok(out)
+    }
+
+    /// DB-loss rebuild support: drop every non-terminal mirror row.
+    /// Terminal rows (restored/purged) are history and are kept; the
+    /// caller re-inserts live rows from on-disk manifests.
+    pub fn delete_live_quarantine_rows(&mut self) -> Result<usize, HistoryError> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM quarantine WHERE status NOT IN ('restored','purged')",
+                [],
+            )
+            .map_err(|e| sql_err(&self.path, e))?;
+        Ok(n)
+    }
+}
+
+/// Plain-language view of one audit row (Phase 5 history screen /
+/// `tidyard history`): title + reason a non-technical person
+/// understands, human-recognisable target, and whether the row is
+/// internal bookkeeping (audit preflight) that plain history hides
+/// but technical mode / export keep. The raw row is never altered.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlainAudit {
+    pub title: String,
+    pub reason: String,
+    pub target: String,
+    pub technical_only: bool,
+}
+
+pub fn plain_audit(row: &AuditRow) -> PlainAudit {
+    let detail: serde_json::Value = row
+        .detail_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let status = detail.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let flag = |name: &str| detail.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut plain_reason = detail
+        .get("plain_reason")
+        .and_then(|v| v.as_str())
+        .or_else(|| detail.get("reason").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let plain_target = detail
+        .get("display_label")
+        .and_then(|v| v.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(&row.target)
+        .to_string();
+    let result = row.result.as_deref().unwrap_or("");
+    // Honesty flags recorded in the audit detail (Phase 5 review):
+    // a keep-both restore did not go back where it came from, and a
+    // delete-now may have freed nothing or deleted a damaged /
+    // already-missing payload. Titles must say so.
+    let kept_both = flag("kept_both");
+    let (title, technical_only): (&str, bool) = match row.action.as_str() {
+        "audit-preflight" => ("Audit log check", true),
+        "quarantine" if result == "ok" => {
+            ("Cleaned — moved to Cleaned items, can be put back", false)
+        }
+        "quarantine" => ("Could not clean — left alone", false),
+        "clean" => match status {
+            "quarantined" => ("Cleaned — moved to Cleaned items, can be put back", false),
+            "would-quarantine" => ("Checked only — nothing was cleaned (dry run)", false),
+            "covered" => ("Already covered by a larger cleaned item", false),
+            "failed" => ("Could not clean — left alone", false),
+            "excluded" => ("Never cleaned by Tidyard — left alone", false),
+            "not-approved" => ("Not approved — left alone", false),
+            _ => ("Skipped — left alone", false),
+        },
+        "docker-clean" => match status {
+            "deleted" => ("Docker deleted for good — cannot be put back", false),
+            "already-gone" => ("Docker item was already gone", false),
+            "would-delete" => ("Checked only — nothing was deleted (dry run)", false),
+            "failed" => ("Could not delete from Docker — left alone", false),
+            "excluded" => ("Never deleted by Tidyard — left alone", false),
+            "not-approved" => ("Not approved — left alone", false),
+            _ => ("Skipped — left alone", false),
+        },
+        "worktree-clean" => match status {
+            "removed" => ("Extra project copy removed — the branch stays", false),
+            "would-remove" => ("Checked only — nothing was removed (dry run)", false),
+            "failed" => ("Could not remove the copy — left alone", false),
+            "excluded" => ("Never removed by Tidyard — left alone", false),
+            "not-approved" => ("Not approved — left alone", false),
+            _ => ("Skipped — left alone", false),
+        },
+        "restore" if result == "ok" && kept_both => {
+            ("Put back beside the new one — kept both", false)
+        }
+        "restore" if result == "ok" => ("Put back where it came from", false),
+        "restore" => ("Could not put back", false),
+        "purge" if result == "ok" && flag("payload_missing") => (
+            "Cleaned item record removed — its files were already gone",
+            false,
+        ),
+        "purge" if result == "ok" && flag("payload_damaged") => {
+            ("Damaged cleaned item deleted for good", false)
+        }
+        "purge" if result == "ok" => ("Deleted for good — cannot be put back", false),
+        "purge" => ("Could not delete for good", false),
+        "purge-expired" if result == "ok" => ("Expired cleaned items deleted for good", false),
+        "purge-expired" => ("Could not delete expired cleaned items", false),
+        "cleanup" if result == "ok" => ("Tidyard tidied its cleaned-items store", false),
+        "cleanup" => ("Could not tidy the cleaned-items store", false),
+        "recover" if result == "ok" => ("Recovered an interrupted clean", false),
+        "recover" => ("Could not recover an interrupted clean", false),
+        "rebuild-db" if result == "ok" => ("Rebuilt the cleaned-items list", false),
+        "rebuild-db" => ("Could not rebuild the cleaned-items list", false),
+        "store-lock" if result == "ok" => ("Recovered Tidyard's cleaned-items store lock", false),
+        "store-lock" => ("Could not recover the cleaned-items store lock", false),
+        // Phase 6 scheduled checks / auto-clean / scheduler registration.
+        "scheduled-check" if result == "alert" => {
+            ("Scheduled check — your disk needs attention", false)
+        }
+        "scheduled-check" if result == "ok" => ("Scheduled check — all good", false),
+        "scheduled-check" => ("Scheduled check — something could not be done", false),
+        "auto-clean" if result == "ok" => (
+            "Automatic cleaning — safe leftovers moved to Cleaned items",
+            false,
+        ),
+        "auto-clean" => ("Automatic cleaning — nothing was cleaned", false),
+        "schedule-install" if result == "ok" => ("Scheduled checks turned on", false),
+        "schedule-install" => ("Could not turn on scheduled checks", false),
+        "schedule-uninstall" if result == "ok" => ("Scheduled checks turned off", false),
+        "schedule-uninstall" => ("Could not turn off scheduled checks", false),
+        // Phase 8 guided vhdx compaction: Tidyard only ever writes
+        // the script; the user runs it as administrator themselves.
+        "vhdx-compact-script" if result == "ok" => (
+            "Prepared Docker/Linux disk compaction steps — Tidyard did not run them",
+            false,
+        ),
+        "vhdx-compact-script" => ("Compaction steps not prepared — nothing was written", false),
+        _ if result == "ok" => ("Done", false),
+        _ if result == "failed" => ("Something could not be done — left alone", false),
+        _ => ("Skipped — left alone", false),
+    };
+    if plain_reason.is_empty() {
+        plain_reason = match row.action.as_str() {
+            "restore" if result == "ok" && kept_both => format!(
+                "Something new was already at the original place, so this was put back                  beside it at {plain_target}. The new one was not overwritten."
+            ),
+            "restore" if result == "ok" => format!("Put back at {plain_target}."),
+            "purge" if result == "ok" && flag("payload_missing") => {
+                "Nothing was deleted and no space was freed — the files were already gone;                  only Tidyard's record was removed."
+                    .to_string()
+            }
+            "purge" if result == "ok" && flag("may_free_zero_bytes") => {
+                "This may have freed 0 bytes: its files were still linked from elsewhere,                  so the space may not have come back."
+                    .to_string()
+            }
+            "purge" if result == "ok" && flag("payload_damaged") => {
+                "The cleaned item was damaged and could not have been put back safely;                  it was deleted as requested."
+                    .to_string()
+            }
+            _ => String::new(),
+        };
+    }
+    PlainAudit {
+        title: title.to_string(),
+        reason: plain_reason,
+        target: plain_target,
+        technical_only,
     }
 }
 
@@ -1026,6 +1534,103 @@ mod tests {
         assert!(!over_budget(1_000_000, None));
         assert!(!over_budget(100, Some(100)));
         assert!(over_budget(101, Some(100)));
+    }
+
+    #[test]
+    fn migration_v1_to_v2_adds_uid_and_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        {
+            // Hand-built v1 schema, as shipped in v0.1.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE audit (id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+                    action TEXT NOT NULL, target TEXT NOT NULL,
+                    verdict_at_action TEXT, bytes_freed INTEGER, result TEXT);
+                 CREATE TABLE quarantine (id INTEGER PRIMARY KEY,
+                    created_at INTEGER NOT NULL, original_path TEXT NOT NULL,
+                    quarantine_path TEXT NOT NULL, manifest_json TEXT NOT NULL,
+                    expires_at INTEGER, status TEXT NOT NULL DEFAULT 'active');
+                 INSERT INTO audit (at, action, target, result)
+                    VALUES (1, 'quarantine', '/x', 'ok');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let mut store = HistoryStore::open(&path).unwrap();
+        assert!(store.column_exists("quarantine", "uid").unwrap());
+        assert!(store.column_exists("audit", "detail_json").unwrap());
+        // Pre-v2 audit row survives; new writes use the new columns.
+        store
+            .record_audit(
+                2,
+                "restore",
+                "/x",
+                Some("REMOVE"),
+                Some(5),
+                "ok",
+                Some("{}"),
+            )
+            .unwrap();
+        let rows = store.list_audit(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].detail_json.as_deref(), Some("{}"));
+        assert_eq!(rows[1].detail_json, None);
+        store
+            .upsert_quarantine_row("uid1", 2, "/x", "/q/payload", "{}", Some(9), "active")
+            .unwrap();
+        store
+            .upsert_quarantine_row("uid1", 3, "/x", "/q/payload", "{}", Some(9), "active")
+            .unwrap();
+        assert_eq!(store.list_quarantine_rows().unwrap().len(), 1);
+        // Reopening an already-v2 DB is a no-op.
+        drop(store);
+        let store = HistoryStore::open(&path).unwrap();
+        assert_eq!(store.list_quarantine_rows().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plain_audit_titles_are_honest_about_keep_both_and_purge_flags() {
+        let row = |action: &str, result: &str, detail: &str| AuditRow {
+            id: 1,
+            at_unix: 1,
+            action: action.to_string(),
+            target: "/x/node_modules.tidyard-restored-abc".to_string(),
+            verdict_at_action: None,
+            bytes_freed: None,
+            result: Some(result.to_string()),
+            detail_json: Some(detail.to_string()),
+        };
+        let kept = plain_audit(&row(
+            "restore",
+            "ok",
+            r#"{"kept_both":true,"original_path":"/x/node_modules"}"#,
+        ));
+        assert!(kept.title.contains("beside"), "{}", kept.title);
+        assert!(!kept.title.contains("where it came from"));
+        assert!(kept.reason.contains("not overwritten"), "{}", kept.reason);
+
+        let zero = plain_audit(&row("purge", "ok", r#"{"may_free_zero_bytes":true}"#));
+        assert!(zero.reason.contains("freed 0 bytes"), "{}", zero.reason);
+        let damaged = plain_audit(&row("purge", "ok", r#"{"payload_damaged":true}"#));
+        assert!(damaged.title.contains("Damaged"), "{}", damaged.title);
+        let missing = plain_audit(&row("purge", "ok", r#"{"payload_missing":true}"#));
+        assert!(missing.title.contains("already gone"), "{}", missing.title);
+        assert!(
+            missing.reason.contains("no space was freed"),
+            "{}",
+            missing.reason
+        );
+
+        // Failed housekeeping must not read as done.
+        let failed = plain_audit(&row("purge-expired", "failed", "{}"));
+        assert!(failed.title.contains("Could not"), "{}", failed.title);
+        let excluded = plain_audit(&row("clean", "skipped", r#"{"status":"excluded"}"#));
+        assert!(
+            excluded.title.contains("Never cleaned"),
+            "{}",
+            excluded.title
+        );
     }
 
     #[test]

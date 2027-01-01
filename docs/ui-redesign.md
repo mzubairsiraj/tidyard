@@ -267,3 +267,156 @@ technical-details expander.
 Credit: method from unslop by Damir Sokolovsky
 ([@heydamir](https://x.com/heydamir)),
 https://github.com/heydamir/unslop, CC BY 4.0.
+
+## Round 4 (2027-01-01) — icons, minimal, visual, animated
+
+Muhammad's feedback on round 3 + v0.2: too text-heavy, "I do not
+see a single icon"; best UX does not over-explain. Direction:
+ClickUp-like calm dashboard — icon + short label + number beats
+sentences; visual elements and micro-interactions guide instead
+of paragraphs. Audience and plain words unchanged, just concise.
+
+### Direction (five lines)
+
+- **Product.** Shows a non-technical AI-agent user what fills
+  their disk and what is safe to clean, at a glance.
+- **Character.** Calm, visual, reassuring.
+- **World.** A tidy control panel: warm white cards, soft
+  borders, status colour only where it means something.
+- **Moments.** (1) Disk donut + count-up safe GB in rose.
+  (2) Animated share/category bars with category icon chips.
+- **Signature.** Status is always icon + colour + short label
+  (shield-check Safe, eye Check, lock Keep), everywhere.
+
+### What changed
+
+- **Icon system** (`app/src/icons.tsx`, no new dependency):
+  38 inline line icons, 24 grid, 1.5px stroke, round caps —
+  nav, verdicts, categories (container, database, bot,
+  git-branch, package, globe, hammer, zap…), actions (radar
+  scan, sparkles clean, undo, trash, heart-pulse, code).
+  No emoji icons. Icon colour = text role or verdict, never
+  decoration.
+- **Text cut hard.** Home: stat chips, donut, split chips
+  ("4.9 GB put-back · 14 days"), group cards = pill + GB +
+  icon + count. Explanations moved behind (i) info popovers
+  (hover/click, aria-labelled). Page subtitles one short line
+  or gone; item rows = icon chip + name + age + GB + pill;
+  review rows = reason + age; group blurbs behind (i).
+  Safety-critical lines stay visible and short: "nothing
+  cleaned yet", no-undo chips, separate irreversible confirms
+  (full wording kept), settings safety hints kept.
+- **Visuals.** Disk donut (used/free, safe arc rose), animated
+  share + category bars, category icon chips, status pills
+  with icons, success check disc after cleaning.
+- **Motion** (150–300ms, one easing, `prefers-reduced-motion`
+  respected): screen fade-rise, card hover lift + chevron
+  nudge, count-up GB, bars grow, drawer slide, tick scale,
+  scan radar spin + skeleton shimmer, cleaning pulse,
+  success pop. No looping decoration, no bounce.
+- Kept: all v0.2 flows (scan/cancel, filter/search/sort/
+  keyboard, why drawer, approval + separate confirms,
+  cleaned restore, history, settings, health check, technical
+  toggle, demo strip). No safety logic in frontend.
+  1280×800 verified no horizontal scroll.
+
+Credit: method from unslop by Damir Sokolovsky
+([@heydamir](https://x.com/heydamir)),
+https://github.com/heydamir/unslop, CC BY 4.0.
+
+## Round 4 polish — scroll + JS micro-interactions (2027-01-01)
+
+Muhammad: round 4 "now feels real and readable" but needs subtle
+scroll animation (fade in/out) and JS micro-interactions. Added
+hand-rolled (no animation dependency; `app/src/motion.tsx`):
+IntersectionObserver scroll reveal (fade + 12px rise, 420ms,
+staggered siblings; **once-only** — fading back out on scroll-up
+hurts re-reading, so elements settle), sliding nav indicator
+(measured + transform glide), press ripple (delegated, buttons/
+chips/tabs), animated numbers gliding from previous value (hero,
+group cards, confirm total), JS-interpolated donut arcs, bars
+transition on data change, drawer backdrop fade + slide-out exit,
+why-rows / category rows / biggest rows / outcome rows stagger,
+Items rows fade-stagger on filter/search/sort change (virtualizer
+untouched), tick check draw-in (stroke-dashoffset, native checkbox
+kept focusable underneath), success check draw, error shake,
+scan stage check-in + skeleton stagger, sticky top bar shadow on
+scroll, headline scroll-linked fade/rise, back-to-top button,
+subtle cursor-tracked glow on the hero card. No tilt (slop risk).
+Transform/opacity only; observers/listeners cleaned up;
+`prefers-reduced-motion` disables all of it (verified: reveal
+opacity 1, numbers snap, checks pre-drawn). Evidence: build
+strict clean, plain-language tests 13/13, cargo 376 passed,
+1280x800 scrollWidth = 1280. Video:
+`your_files/tidyard-ui-review/tidyard-ui-review-v4b.mp4`
+(demo data, browser preview; native window still unverified).
+
+## Round 4 rubber tab indicator (2027-01-01)
+
+Muhammad asked for a rubber tab-jump: moving Home -> History,
+the indicator stretches from one side to History while the other
+side stays on Home; once the leading edge arrives, the trailing
+side jumps in after it. Implemented as `useRubberMark` in
+`app/src/motion.tsx`: the pill's left and right edges animate
+independently via rAF writing transform/width directly (no React
+re-render per frame, no CSS transition). Moving right, the right
+edge races to the target in 300ms easeOutQuint while the left
+edge stays; the left edge then springs in after a 150ms delay,
+370ms easeOutBack (overshoot ~1.35, a few px snap), settling at
+~520ms total. Moving left mirrors it. Verified by sampling the
+mark during Home -> History: left pinned at 0 while width
+stretched 97px -> 468px, then left sprang to 403px (24px
+overshoot past the 379px target, width compressing to 81px)
+before settling exactly on History (379px / 106px). Rapid
+clicks retarget from the current interpolated rect (direction
+recomputed from its live centre), so mid-stretch clicks stretch
+from the live shape, never jump. Resize and first mount snap;
+`prefers-reduced-motion` snaps instantly. Same rubber mark on
+the verdict filter chips in Everything (dark pill; pill-pop
+removed there so it does not fight the stretch). Screen
+fade-rise retimed to 420ms starting with the stretch so content
+and indicator feel connected. Evidence: build strict clean,
+plain-language tests 13/13, cargo 376 passed. Video:
+`your_files/tidyard-ui-review/tidyard-ui-review-v4c.mp4`
+(30.8s, demo data; Home<->History, Home->Settings, chips, rapid
+tab clicks at normal speed — the 520ms stretch spans ~16 frames
+at 30fps), mid-stretch frames `v4c-01..03-*.png` extracted
+from the screencast.
+
+## Round 4 spring tab indicator (2027-01-01)
+
+Muhammad: rubber is good "but it should be spring animation".
+Replaced the time-based easing (easeOutQuint/easeOutBack
+keyframes) in `useRubberMark` with a true damped-spring
+integrator per edge. Each edge (left, right, top, height) is an
+independent spring — position, velocity, target — integrated
+with semi-implicit Euler in substeps of at most 1/240s at rAF
+dt (dt clamped to 33ms for tab-switch safety). Named constants
+in `app/src/motion.tsx`: `SPRING_LEAD` k=380 c=34 m=1
+(zeta ~0.87, near-critical: leading edge races to target,
+~1px overshoot), `SPRING_TRAIL` k=300 c=22 m=1 (zeta ~0.64,
+underdamped: trailing edge springs in with natural overshoot
+and one small oscillation), `SPRING_SIDE` k=320 c=32 (top/
+height), `SPRING_TRAIL_DELAY_MS` = 80 (trailing edge anchored
+on the old tab while the leading edge stretches away, then
+released). Spring state lives in a ref across retargets, so
+rapid clicks keep position AND velocity — only targets and
+params change; the pill reverses with its live momentum.
+Rest detection: every edge |x-target| < 0.1px and |v| < 1px/s
+past any anchor delay -> snap exact and stop rAF (2s safeguard
+snap). Resize/first mount/reduced-motion snap. Same hook on
+nav pill and verdict chips.
+
+Sampled live Home -> History (target left 379px, width 106px):
+left edge pinned at 0 through ~92ms while width stretched
+97px -> 313px max; trailing edge then sprang in, overshooting
+to left 405px (+26px, width compressed to 81px), oscillated
+once small (dip to 377px), visually settled ~540ms, exact
+rest snap by ~890ms. Rapid reversal (Home, then Settings at
+180ms, then Home at 360ms) stayed continuous — no position
+jumps, momentum carried through each retarget, settled exactly
+on Home. Evidence: build strict clean, plain-language tests
+13/13, cargo 376 passed. Video:
+`your_files/tidyard-ui-review/tidyard-ui-review-v4d.mp4`
+(30.5s, demo data; tab jumps + chips + rapid clicks),
+mid-stretch frames `v4d-01..03-*.png`.

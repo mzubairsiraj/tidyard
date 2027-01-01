@@ -18,6 +18,11 @@ fn main() {
         os: OsKind::current(),
         config_path: Some(PathBuf::from(&args[2])),
         history_path: Some(PathBuf::from(&args[3])),
+        docker_endpoint: None,
+        vhdx_roots: Vec::new(),
+        update_api_url: None,
+        autostart_exe: None,
+        schedule_status_override: None,
     };
     let request = ScanRequest {
         include_docker: false,

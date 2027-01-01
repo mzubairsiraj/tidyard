@@ -10,6 +10,7 @@ fn run(home: &Path, args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_tidyard"))
         .args(args)
         .env("HOME", home)
+        .env("TIDYARD_TEST_PROCESS_SNAPSHOT", "complete")
         .env("TIDYARD_DATA_DIR", home.join("data"))
         .output()
         .unwrap();

@@ -65,6 +65,8 @@ impl Fixture {
             .arg("--config")
             .arg(&self.config)
             .env("HOME", &self.home)
+            .env("TIDYARD_TEST_PROCESS_SNAPSHOT", "complete")
+            .env("TIDYARD_TEST_PROCESS_SNAPSHOT", "complete")
             .env("TIDYARD_DATA_DIR", &self.data)
             .output()
             .unwrap()

@@ -1,19 +1,24 @@
 //! Minimal hand-rolled Win32 FFI (Phase 7 preparation).
 //!
-//! Decision: no `windows`/`windows-sys` dependency. We need exactly six
-//! calls (`GetCompressedFileSizeW`, `GetDiskFreeSpaceW`,
+//! Decision: no `windows`/`windows-sys` dependency. We need a
+//! handful of calls (`GetCompressedFileSizeW`, `GetDiskFreeSpaceW`,
 //! `GetDiskFreeSpaceExW`, `CreateFileW` + `GetFileInformationByHandle`,
-//! Toolhelp process snapshot); declaring them directly keeps the
+//! `GetFileAttributesW`, Toolhelp process snapshot); declaring them
+//! directly keeps the
 //! dependency tree (and license surface) unchanged, matching the
 //! Phase 2 decision to hand-roll the Docker HTTP transport instead of
 //! pulling ~70 crates for two GETs. `windows-sys` is MIT OR Apache-2.0
 //! and would be acceptable if the FFI surface grows — revisit then.
 //!
-//! Everything here is `#[cfg(windows)]` and read-only: handles are
-//! opened with `FILE_READ_ATTRIBUTES` and full sharing, nothing is
-//! written, no process is touched. Every failure returns `None`/empty
-//! so callers fall back conservatively (apparent size, Unknown
-//! process check) — never false-safe.
+//! Everything here is `#[cfg(windows)]` and read-only except
+//! `move_file_no_replace` (the quarantine engine's no-replace
+//! rename) and the store-lock byte-range lock (`lock_file_exclusive`):
+//! handles are opened with `FILE_READ_ATTRIBUTES` and full sharing,
+//! no process is touched. Every failure returns `None` so callers
+//! fall back conservatively (apparent size, Unknown process check,
+//! lock contention) — never false-safe. In particular a failed
+//! Toolhelp snapshot is `None` (Unknown), never an empty process
+//! list that could be read as "holder pid is dead".
 //!
 //! Validated on Muhammad's Windows machine 2026-12-29 (doctor,
 //! allocated/hardlink fixture exact, Docker pipe live). Phase C
@@ -104,10 +109,41 @@ extern "system" {
     ) -> i32;
     fn CloseHandle(object: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
     fn SetLastError(error_code: u32);
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
     fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+    fn LockFileEx(
+        file: Handle,
+        flags: u32,
+        reserved: u32,
+        number_of_bytes_to_lock_low: u32,
+        number_of_bytes_to_lock_high: u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn UnlockFileEx(
+        file: Handle,
+        reserved: u32,
+        number_of_bytes_to_unlock_low: u32,
+        number_of_bytes_to_unlock_high: u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn GetComputerNameW(buffer: *mut u16, size: *mut u32) -> i32;
+    fn GetFileAttributesW(file_name: *const u16) -> u32;
+}
+
+/// `OVERLAPPED` for LockFileEx: only the offset fields matter here
+/// (the sentinel-byte offset, see `lock_file_exclusive`); the rest
+/// must be zeroed.
+#[repr(C)]
+#[derive(Default)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: Handle,
 }
 
 /// NUL-terminated UTF-16 for `path`, with the `\\?\` extended-length
@@ -328,12 +364,14 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64, u64)> {
 
 /// `(pid, exe_name)` for every process in a Toolhelp snapshot.
 /// Names only — Windows exposes no supported way to read another
-/// process's cwd (see process.rs). Empty on snapshot failure.
-pub fn process_names() -> Vec<(u32, String)> {
+/// process's cwd (see process.rs). `None` on snapshot failure:
+/// Unknown, never an empty list (an empty list would read as
+/// "every pid is dead" to lock stale-detection).
+pub fn process_names() -> Option<Vec<(u32, String)>> {
     // SAFETY: documented flags; pid 0 = all processes for SNAPPROCESS.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return Vec::new();
+        return None;
     }
     let mut out = Vec::new();
     let mut entry = ProcessEntry32W {
@@ -350,6 +388,13 @@ pub fn process_names() -> Vec<(u32, String)> {
     };
     // SAFETY: snapshot valid; entry.size set as required by the API.
     let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    if ok == 0 {
+        // A snapshot with no first process is a failure, not proof
+        // that no processes exist (the caller itself is running).
+        // SAFETY: snapshot handle closed exactly once.
+        unsafe { CloseHandle(snapshot) };
+        return None;
+    }
     while ok != 0 {
         let end = entry
             .exe_file
@@ -366,5 +411,215 @@ pub fn process_names() -> Vec<(u32, String)> {
     }
     // SAFETY: snapshot handle closed exactly once.
     unsafe { CloseHandle(snapshot) };
-    out
+    Some(out)
+}
+
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+/// ERROR_LOCK_VIOLATION: another handle holds the byte range.
+pub const ERROR_LOCK_VIOLATION: u32 = 33;
+
+/// Offset of the single sentinel byte the store lock actually
+/// locks (Phase 2 round 2, H1). Windows byte-range locks are
+/// *mandatory* for other handles: locking the record range (the
+/// old whole-file lock) made the pid/token record unreadable via
+/// a second handle, so lock revalidation and the contender's
+/// holder message both failed on Windows. Locking one byte at a
+/// far offset — well outside the small record at the start of
+/// the file — keeps the record readable while contenders still
+/// collide on the sentinel. Locking beyond EOF does not extend
+/// the file. The record is capped far below this offset when
+/// read (see `executor`), so a tampered huge lock file cannot
+/// make the record overlap the sentinel in any code path that
+/// matters.
+pub(crate) const LOCK_SENTINEL_OFFSET: u64 = 1 << 30;
+
+fn sentinel_overlapped() -> Overlapped {
+    Overlapped {
+        offset: LOCK_SENTINEL_OFFSET as u32,
+        offset_high: (LOCK_SENTINEL_OFFSET >> 32) as u32,
+        ..Overlapped::default()
+    }
+}
+
+/// Try to take the exclusive store lock behind `handle`, without
+/// waiting: one sentinel byte at [`LOCK_SENTINEL_OFFSET`], never
+/// the record range (see there). The lock is held by the open
+/// handle and released by the OS if the process dies, so a
+/// crashed holder can never leave a live lock behind.
+/// `Err(ERROR_LOCK_VIOLATION)` means another Tidyard holds it; any
+/// other error code means the lock could not be taken at all —
+/// callers must treat both as contention/refusal, never proceed.
+///
+/// Runtime-unverified on Windows until Muhammad's validation
+/// (steps in `docs/v0.2/phase-2-design.md`, round 2); this is
+/// compile/clippy-verified only in the VM.
+pub(crate) fn lock_file_exclusive(handle: Handle) -> Result<(), u32> {
+    let mut overlapped = sentinel_overlapped();
+    // SAFETY: handle is a valid open file handle owned by the
+    // caller; overlapped carries the sentinel offset and outlives
+    // the call; length is exactly one byte at that offset.
+    let ok = unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        // SAFETY: thread-local error state set by the failed call.
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// Release a lock taken by [`lock_file_exclusive`]. Best effort:
+/// closing the handle releases it anyway.
+pub(crate) fn unlock_file(handle: Handle) {
+    let mut overlapped = sentinel_overlapped();
+    // SAFETY: same invariants as lock_file_exclusive; the range
+    // (sentinel offset, one byte) matches the locked range exactly.
+    unsafe {
+        UnlockFileEx(handle, 0, 1, 0, &mut overlapped);
+    }
+}
+
+/// `(volume_serial, file_index)` identity of an already-open file
+/// handle, for store-lock revalidation (the lock path must still
+/// name the file we hold locked). `None` on failure.
+pub(crate) fn file_identity_handle(handle: Handle) -> Option<(u64, u64)> {
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: handle is valid and owned by the caller; info is a
+    // valid out-struct. The handle is NOT closed here.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+    Some((info.volume_serial_number as u64, index))
+}
+
+/// NetBIOS computer name, for the store-lock holder record.
+/// `None` on failure (callers record "unknown").
+pub fn computer_name() -> Option<String> {
+    let mut buffer = [0u16; 64];
+    let mut size = buffer.len() as u32;
+    // SAFETY: buffer/size are valid in/out parameters; on success
+    // size is the name length excluding the NUL terminator.
+    let ok = unsafe { GetComputerNameW(buffer.as_mut_ptr(), &mut size) };
+    if ok == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..size as usize]))
+}
+
+/// Move/rename `src` to `dst` **without** `MOVEFILE_REPLACE_EXISTING`:
+/// the OS refuses if `dst` already exists (ERROR_ALREADY_EXISTS /
+/// ERROR_FILE_EXISTS), so a destination created after our existence
+/// check is never overwritten. No `MOVEFILE_COPY_ALLOWED` either —
+/// a cross-volume move fails with ERROR_NOT_SAME_DEVICE (17) and the
+/// caller falls back to its verified copy path. This is the one
+/// mutating call in this module; it exists for the quarantine
+/// engine's no-replace rename (v0.2 Phase 1, finding H1).
+pub fn move_file_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let wide_src = wide_path(src);
+    let wide_dst = wide_path(dst);
+    // SAFETY: both wide strings are NUL-terminated and outlive the
+    // call; flags = 0 means no replace, no copy fallback, no
+    // delay-until-reboot.
+    let ok = unsafe { MoveFileExW(wide_src.as_ptr(), wide_dst.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        // SAFETY: thread-local error state set by the failed call.
+        Err(std::io::Error::from_raw_os_error(
+            unsafe { GetLastError() } as i32
+        ))
+    }
+}
+
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+/// Open the reparse point itself, never its target (H2): a
+/// symlink swapped in after the attribute pre-check is opened
+/// as a link and then rejected by handle verification below,
+/// instead of redirecting the exclusive open outside the
+/// proven tree.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+/// ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+const ERROR_SHARING_VIOLATION: u32 = 32;
+const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
+/// Attributes that must never be opened by the lock probe:
+/// reparse points (links), and cloud placeholders whose open
+/// could trigger a recall download (OFFLINE / RECALL_ON_OPEN /
+/// RECALL_ON_DATA_ACCESS).
+const PROBE_SKIP_ATTRIBUTES: u32 = 0x0000_0400 | 0x0000_1000 | 0x0004_0000 | 0x0040_0000;
+
+/// Positive-only lock probe (v0.2 Phase 7, review H2): try to
+/// open `path` with `FILE_READ_ATTRIBUTES` only (never
+/// `GENERIC_READ` — no data access is requested) and share
+/// mode 0, with `FILE_FLAG_OPEN_REPARSE_POINT`, verify the
+/// opened handle is a plain file (not a reparse point,
+/// directory or cloud placeholder), close immediately, never
+/// read a byte. A sharing/lock violation proves another
+/// process has the file open incompatibly right now
+/// (`LockProbe::Locked` — the only signal). Success proves only
+/// that this file, at this instant, could be opened
+/// exclusively; any other error (denied, vanished, placeholder,
+/// reparse point) is `Unknown`. Absence of a positive proves
+/// nothing about the item as a whole — see
+/// `docs/v0.2/phase-7-design.md` §1/§2.3.
+///
+/// Runtime-unverified on Windows until Muhammad's validation;
+/// compile/clippy-verified only in the VM.
+pub fn file_open_elsewhere(path: &Path) -> crate::agent_activity::LockProbe {
+    use crate::agent_activity::LockProbe;
+    let wide = wide_path(path);
+    // SAFETY: wide is NUL-terminated and outlives the call.
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES || attributes & PROBE_SKIP_ATTRIBUTES != 0 {
+        return LockProbe::Unknown;
+    }
+    // SAFETY: wide is NUL-terminated and outlives the call; null
+    // security attributes / template are documented-valid. Share
+    // mode 0 is the probe: it fails iff another handle's access
+    // or sharing is incompatible. FILE_READ_ATTRIBUTES requests
+    // no data access; OPEN_REPARSE_POINT opens a link itself,
+    // never its target. No bytes are read.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+        // Handle verification (H2): the attribute pre-check
+        // above is racy, so re-check what was actually opened.
+        // A reparse point / directory / placeholder handle is
+        // Unknown, never NotLocked.
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: handle is valid; info is a valid out-struct.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        // SAFETY: handle from CreateFileW, closed exactly once.
+        unsafe { CloseHandle(handle) };
+        if ok == 0 || info.file_attributes & (PROBE_SKIP_ATTRIBUTES | FILE_ATTRIBUTE_DIRECTORY) != 0
+        {
+            return LockProbe::Unknown;
+        }
+        return LockProbe::NotLocked;
+    }
+    // SAFETY: thread-local error state set by the failed call.
+    match unsafe { GetLastError() } {
+        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION_CODE => LockProbe::Locked,
+        _ => LockProbe::Unknown,
+    }
 }

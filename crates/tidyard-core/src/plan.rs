@@ -1,11 +1,10 @@
 //! Dry-run reclaim planner (Phase 3).
 //!
 //! Turns classified [`Item`]s into an ordered list of actions that
-//! *would* run in v0.2 — exact command / Engine API call, estimated
-//! bytes, verdict and reasons per action. **Nothing here executes.**
-//! There is no delete/prune/remove call in this module or anywhere in
-//! v0.1; the command strings are documentation of future intent,
-//! re-checked against fresh proof before any v0.2 execution.
+//! *would* run — exact command / Engine API call, estimated bytes,
+//! verdict and reasons per action. **Nothing here executes:** the
+//! command strings document intent; the executor re-checks fresh
+//! proof immediately before any real action (v0.2 Phases 2–4).
 //!
 //! Ordering: safest first, largest first within a safety group —
 //! age-policy caches, regenerable build dirs, Docker build cache,
@@ -73,7 +72,7 @@ pub struct PlanTotals {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
-    /// Always true in v0.1: this plan deletes nothing.
+    /// Always true: a plan is a dry run and deletes nothing.
     pub dry_run: bool,
     pub generated_at_unix: i64,
     pub actions: Vec<PlanAction>,
@@ -107,20 +106,23 @@ fn action_for(item: &Item) -> (String, String) {
     match item.category {
         Category::Worktree => (
             "git_worktree_remove".into(),
-            format!("git worktree remove {}", quote(&item.path_or_ref)),
+            format!(
+                "git worktree remove {}  (never forced; branch kept; re-check clean+merged+pushed+no ignored files of value first; build folders inside are deleted for good)",
+                quote(&item.path_or_ref)
+            ),
         ),
         Category::DockerImage => {
             let id = item.id.strip_prefix("docker:image:").unwrap_or(&item.id);
             (
                 "docker_api".into(),
-                format!("DELETE /images/{id}  (Engine API; re-check containers=0 first)"),
+                format!("DELETE /images/{id}?noprune=1  (Engine API; no force; re-check dangling + containers=0 first)"),
             )
         }
         Category::DockerContainer => {
             let id = item.id.strip_prefix("docker:container:").unwrap_or(&item.id);
             (
                 "docker_api".into(),
-                format!("DELETE /containers/{id}  (Engine API; stopped containers only)"),
+                format!("DELETE /containers/{id}  (Engine API; no force, no volumes flag; stopped containers only)"),
             )
         }
         Category::DockerVolume => {
@@ -131,14 +133,22 @@ fn action_for(item: &Item) -> (String, String) {
             (
                 "docker_api".into(),
                 format!(
-                    "DELETE /volumes/{name}  (Engine API; anonymous unreferenced volumes only — named volumes are never planned)"
+                    "DELETE /volumes/{name}  (Engine API; no force; only volumes Docker labels anonymous with a lowercase 64-hex name and no references — named/unlabelled volumes are never planned)"
                 ),
             )
         }
-        Category::DockerBuildCache => (
-            "docker_api".into(),
-            "POST /build/prune  (Engine API; unused build cache only, re-check in_use first; one call covers all listed cache actions)".into(),
-        ),
+        Category::DockerBuildCache => {
+            let id = item
+                .id
+                .strip_prefix("docker:build-cache:")
+                .unwrap_or(&item.id);
+            (
+                "docker_api".into(),
+                format!(
+                    "POST /build/prune?filters={{\"id\":[\"{id}\"]}}  (Engine API; no all — this one unused+unshared cache record only, re-check in_use/shared first)"
+                ),
+            )
+        }
         _ => (
             "quarantine_move".into(),
             format!(

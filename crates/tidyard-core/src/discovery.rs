@@ -17,6 +17,7 @@
 //! Overlapping sources are deduplicated by canonical path so a cache
 //! inside a scanned root is never counted twice.
 
+use crate::agent_activity::attach_agent_activity;
 use crate::category::Category;
 use crate::classifier::{classify_items, ClassifyContext};
 use crate::config::{Config, OsKind};
@@ -26,7 +27,7 @@ use crate::item::{
     category_totals, items_from_docker, items_from_worktrees, Evidence, Item, ItemCategoryTotal,
     Verdict,
 };
-use crate::process::apply_process_check;
+use crate::process::{apply_with_snapshot, process_cwds, ProcessSnapshot};
 use crate::scan::{scan, ScanOptions};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -42,6 +43,11 @@ pub struct DiscoveryOptions {
     /// Also query Docker (unreachable daemon ⇒ error note, not failure).
     pub include_docker: bool,
     pub docker_top_n: usize,
+    /// Process snapshot override; `None` = fresh snapshot. Honoured
+    /// only under the `test-seams` feature (P2-6) — production
+    /// callers cannot inject a fake complete snapshot. A partial
+    /// snapshot downgrades REMOVE to Check-first (P2-5).
+    pub process_snapshot: Option<Result<ProcessSnapshot, String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -133,6 +139,41 @@ pub fn known_locations(home: &Path, os: OsKind) -> Vec<KnownLocation> {
             "agent_state",
         ),
         loc(
+            h(&[".continue"]),
+            Category::AgentState,
+            Some("continue"),
+            "Continue state",
+            "agent_state",
+        ),
+        loc(
+            h(&[".windsurf"]),
+            Category::AgentState,
+            Some("windsurf"),
+            "Windsurf state",
+            "agent_state",
+        ),
+        loc(
+            h(&[".gemini"]),
+            Category::AgentState,
+            Some("gemini"),
+            "Gemini state",
+            "agent_state",
+        ),
+        loc(
+            h(&[".codeium"]),
+            Category::AgentState,
+            Some("codeium"),
+            "Codeium state",
+            "agent_state",
+        ),
+        loc(
+            h(&[".github-copilot"]),
+            Category::AgentState,
+            Some("copilot"),
+            "Copilot state",
+            "agent_state",
+        ),
+        loc(
             h(&[".npm"]),
             Category::PackageCache,
             None,
@@ -168,6 +209,19 @@ pub fn known_locations(home: &Path, os: OsKind) -> Vec<KnownLocation> {
                 Category::AgentState,
                 Some("cursor"),
                 "Cursor config",
+                "agent_state",
+            ),
+            loc(
+                h(&[
+                    ".config",
+                    "Code",
+                    "User",
+                    "globalStorage",
+                    "github.copilot-chat",
+                ]),
+                Category::AgentState,
+                Some("copilot"),
+                "Copilot Chat state",
                 "agent_state",
             ),
             loc(
@@ -222,6 +276,20 @@ pub fn known_locations(home: &Path, os: OsKind) -> Vec<KnownLocation> {
                 "agent_state",
             ),
             loc(
+                h(&[
+                    "Library",
+                    "Application Support",
+                    "Code",
+                    "User",
+                    "globalStorage",
+                    "github.copilot-chat",
+                ]),
+                Category::AgentState,
+                Some("copilot"),
+                "Copilot Chat state",
+                "agent_state",
+            ),
+            loc(
                 h(&["Library", "pnpm", "store"]),
                 Category::PackageCache,
                 None,
@@ -258,6 +326,20 @@ pub fn known_locations(home: &Path, os: OsKind) -> Vec<KnownLocation> {
                 Category::AgentState,
                 Some("cursor"),
                 "Cursor config",
+                "agent_state",
+            ),
+            loc(
+                h(&[
+                    "AppData",
+                    "Roaming",
+                    "Code",
+                    "User",
+                    "globalStorage",
+                    "github.copilot-chat",
+                ]),
+                Category::AgentState,
+                Some("copilot"),
+                "Copilot Chat state",
                 "agent_state",
             ),
             loc(
@@ -331,8 +413,14 @@ fn agent_hint_for_dir(name: &str) -> Option<&'static str> {
         ".claude" => Some("claude"),
         ".codex" => Some("codex"),
         ".cursor" => Some("cursor"),
-        ".copilot" => Some("copilot"),
+        ".copilot" | ".github-copilot" | "github-copilot" | "github.copilot-chat" => {
+            Some("copilot")
+        }
         ".aider" => Some("aider"),
+        ".continue" => Some("continue"),
+        ".windsurf" => Some("windsurf"),
+        ".gemini" => Some("gemini"),
+        ".codeium" => Some("codeium"),
         _ => None,
     }
 }
@@ -350,7 +438,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
     if options.os == OsKind::Windows {
         // In-app vhdx caveat (Phase 7): shown on Dashboard scan notes.
         notes.push(
-            "WSL2/Docker Desktop store data in a virtual disk (vhdx) that does not shrink when files are deleted inside it — reclaiming there frees space inside the VM, not immediately on the host drive. Compaction is a separate, guided step (v0.2)."
+            "WSL2/Docker Desktop store data in a virtual disk (vhdx) that does not shrink when files are deleted inside it — reclaiming there frees space inside the VM, not immediately on the host drive. Compaction is a separate, guided step: see Settings, Docker / Linux disk file (or tidyard vhdx)."
                 .to_string(),
         );
     }
@@ -403,7 +491,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                 .to_string();
 
             // Outermost categorized dirs become leaf items.
-            let mut leaves: Vec<(PathBuf, Category, u64, u64)> = Vec::new();
+            let mut leaves: Vec<(PathBuf, Category, u64, u64, Option<i64>)> = Vec::new();
             for dir in &report.top_dirs {
                 let Some(name) = dir.path.file_name().and_then(|n| n.to_str()) else {
                     continue;
@@ -411,7 +499,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                 let Some(cat) = Category::from_dir_name(name) else {
                     continue;
                 };
-                if leaves.iter().any(|(p, _, _, _)| dir.path.starts_with(p)) {
+                if leaves.iter().any(|(p, ..)| dir.path.starts_with(p)) {
                     continue; // nested inside an outer categorized dir
                 }
                 leaves.push((
@@ -419,6 +507,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                     cat,
                     dir.apparent_bytes,
                     dir.allocated_bytes,
+                    dir.newest_file_mtime_unix,
                 ));
             }
             // Root itself is a known heavy dir: one item for the whole root.
@@ -433,12 +522,13 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                     cat,
                     report.totals.apparent_bytes,
                     report.totals.allocated_bytes,
+                    report.totals.newest_file_mtime_unix,
                 ));
             }
 
             let mut leaf_apparent = 0u64;
             let mut leaf_allocated = 0u64;
-            for (path, cat, apparent, allocated) in &leaves {
+            for (path, cat, apparent, allocated, newest) in &leaves {
                 leaf_apparent += apparent;
                 leaf_allocated += allocated;
                 let rel = path.strip_prefix(&canonical).unwrap_or(path);
@@ -463,6 +553,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                 item.apparent_bytes = *apparent;
                 item.allocated_bytes = *allocated;
                 item.last_used_at_unix = dir_mtime_unix(path);
+                item.newest_file_mtime_unix = *newest;
                 item.reasons.push(
                     "category accounting only — safety classification is Phase 3".to_string(),
                 );
@@ -484,7 +575,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
             {
                 let child_leaves: Vec<_> = leaves
                     .iter()
-                    .filter(|(p, _, _, _)| p.starts_with(&dir.path))
+                    .filter(|(p, ..)| p.starts_with(&dir.path))
                     .collect();
                 let sub_apparent: u64 = child_leaves.iter().map(|l| l.2).sum();
                 let sub_allocated: u64 = child_leaves.iter().map(|l| l.3).sum();
@@ -502,7 +593,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                     .unwrap_or("other")
                     .to_string();
                 // A child that is itself a leaf was fully accounted above.
-                if leaves.iter().any(|(p, _, _, _)| p == &dir.path) {
+                if leaves.iter().any(|(p, ..)| p == &dir.path) {
                     continue;
                 }
                 let mut item = Item::new(
@@ -514,6 +605,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                 item.apparent_bytes = residual_apparent;
                 item.allocated_bytes = residual_allocated;
                 item.last_used_at_unix = dir_mtime_unix(&dir.path);
+                item.newest_file_mtime_unix = dir.newest_file_mtime_unix;
                 item.reasons
                     .push("project files outside known heavy directories".to_string());
                 items.push(item);
@@ -544,8 +636,8 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
             // Git repos under this root → worktree container items.
             let mut repos: Vec<PathBuf> = leaves
                 .iter()
-                .filter(|(_, cat, _, _)| *cat == Category::Git)
-                .filter_map(|(p, _, _, _)| p.parent().map(|x| x.to_path_buf()))
+                .filter(|(_, cat, ..)| *cat == Category::Git)
+                .filter_map(|(p, ..)| p.parent().map(|x| x.to_path_buf()))
                 .collect();
             if canonical.join(".git").exists() && !repos.contains(&canonical) {
                 repos.push(canonical.clone());
@@ -600,6 +692,7 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
                 item.apparent_bytes = report.totals.apparent_bytes;
                 item.allocated_bytes = report.totals.allocated_bytes;
                 item.last_used_at_unix = dir_mtime_unix(&canonical);
+                item.newest_file_mtime_unix = report.totals.newest_file_mtime_unix;
                 item.reasons.push(format!(
                     "{} — contents measured only, never read; classification is Phase 3",
                     known.label
@@ -629,8 +722,33 @@ pub fn discover(options: &DiscoveryOptions) -> DiscoveryReport {
     }
 
     // ---- process check, classification, totals --------------------------
-    apply_process_check(&mut items);
-    classify_items(&mut items, &ClassifyContext::now(config.min_age_days));
+    #[cfg(feature = "test-seams")]
+    let snapshot = options
+        .process_snapshot
+        .clone()
+        .unwrap_or_else(process_cwds);
+    #[cfg(not(feature = "test-seams"))]
+    let snapshot = {
+        let _ = &options.process_snapshot;
+        process_cwds()
+    };
+    apply_with_snapshot(&mut items, snapshot);
+    // Phase 7 session-file activity (names/mtimes only). The
+    // agent_state toggle governs it too: turning agent state
+    // off means Tidyard does not look at session folders at all.
+    if config.categories.agent_state {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        notes.extend(attach_agent_activity(
+            &mut items,
+            &options.home,
+            options.os,
+            now_unix,
+        ));
+    }
+    classify_items(&mut items, &ClassifyContext::from_config(config));
     items.sort_by_key(|i| std::cmp::Reverse(i.allocated_bytes));
 
     let totals = DiscoveryTotals {

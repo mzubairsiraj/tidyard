@@ -17,9 +17,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tidyard_core::{
-    build_plan, build_report, config_path, config_to_toml, discover, doctor, history_db_path,
-    home_dir, load_config, parse_config, Config, DiscoveryOptions, DiscoveryReport, DoctorReport,
-    GroupBy, HistoryReport, HistoryStore, OsKind, Plan, ScanSnapshot,
+    apply_autostart_plan, autostart_status as core_autostart_status, build_autostart_plan,
+    build_plan, build_report, build_tray_status, check_first_offered, config_path, discover,
+    disk_space as core_disk_space, doctor, evaluate_budgets, history_db_path, home_dir,
+    load_config, prepare_vhdx_script, vhdx_report, write_config, AutostartStatus, BudgetEvaluation,
+    Config, CurlTransport, DiscoveryOptions, DiscoveryReport, DockerEndpoint, DoctorReport,
+    GroupBy, HistoryReport, HistoryStore, OsKind, Plan, PrepareVhdxOptions, RealCommandRunner,
+    ScanSnapshot, ScheduleBackend, ScheduleManager, ScheduleStatus, TrayFacts, UpdateTransport,
+    CURRENT_VERSION, RELEASES_API_URL,
+};
+pub use tidyard_core::{PreparedVhdxScript, TrayStatus, UpdateCheck, VhdxReport};
+
+mod cleanup;
+pub use cleanup::{
+    delete_cleaned_item_now, execute_cleanup, get_audit_history, list_cleaned_items,
+    restore_cleaned_item, AuditHistoryEntry, AuditHistoryResponse, CleanedItemsResponse,
+    CleanupRequest, CleanupResponse, CleanupSummary, DeleteNowResponse, NotCleaned,
+    RestoreResponse,
 };
 
 /// Injectable environment so tests never touch the real home/config/DB.
@@ -31,6 +45,23 @@ pub struct AppContext {
     pub config_path: Option<PathBuf>,
     /// `None` = default history DB location.
     pub history_path: Option<PathBuf>,
+    /// `None` = resolve Docker endpoint from the environment
+    /// (`DOCKER_HOST` / platform default) when a Docker group is
+    /// actually ticked. Tests inject an unreachable endpoint.
+    pub docker_endpoint: Option<DockerEndpoint>,
+    /// Explicit vhdx search roots (Phase 8); empty = the known
+    /// Windows locations. Tests inject a fixture root.
+    pub vhdx_roots: Vec<PathBuf>,
+    /// Update-check API URL override (Phase 9); `None` = the
+    /// GitHub Releases endpoint. Tests inject a loopback URL.
+    pub update_api_url: Option<String>,
+    /// Program registered for start-at-sign-in (Phase 9); `None`
+    /// = the running executable. Tests inject a fixture path.
+    pub autostart_exe: Option<PathBuf>,
+    /// Scheduled-check status override for tray composition
+    /// (Phase 9); `None` = ask the OS scheduler. Tests inject a
+    /// canned status so they never run scheduler commands.
+    pub schedule_status_override: Option<ScheduleStatus>,
 }
 
 impl AppContext {
@@ -43,14 +74,19 @@ impl AppContext {
             os: OsKind::current(),
             config_path: None,
             history_path: None,
+            docker_endpoint: None,
+            vhdx_roots: Vec::new(),
+            update_api_url: None,
+            autostart_exe: None,
+            schedule_status_override: None,
         })
     }
 
-    fn load_config(&self) -> Result<(Config, PathBuf), String> {
+    pub(crate) fn load_config(&self) -> Result<(Config, PathBuf), String> {
         load_config(self.config_path.as_deref()).map_err(|e| e.to_string())
     }
 
-    fn open_history(&self) -> Result<HistoryStore, String> {
+    pub(crate) fn open_history(&self) -> Result<HistoryStore, String> {
         let path = match &self.history_path {
             Some(p) => p.clone(),
             None => history_db_path().map_err(|e| e.to_string())?,
@@ -59,7 +95,7 @@ impl AppContext {
     }
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -110,6 +146,28 @@ pub struct ScanResponse {
     pub history_warning: Option<String>,
     pub budget_bytes: Option<u64>,
     pub over_budget: bool,
+    /// Phase 6 budget evaluation (reclaimable threshold + free-space
+    /// floor), decided by core; the frontend only renders it.
+    pub budget: BudgetEvaluation,
+    /// Phase 5 review-screen facts, decided by core/config — the
+    /// frontend renders tickability from this, never re-decides it.
+    pub cleanup: CleanupInfo,
+}
+
+/// Cleanup facts for the review screen (Phase 5).
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanupInfo {
+    /// Put-back window in days for newly cleaned filesystem items.
+    pub retention_days: u64,
+    /// Kill switch state (config + env): false = cleaning refused.
+    pub reclaim_enabled: bool,
+    /// D5 flag: Check-first filesystem items may be ticked
+    /// individually (never pre-ticked) when true.
+    pub allow_check_first_quarantine: bool,
+    /// Item ids core offers as individually tickable Check-first
+    /// (`check_first_offered`); empty when D5 is off. Docker and
+    /// worktree Check-first items are never in this list.
+    pub check_first_offered_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +175,10 @@ pub struct ConfigResponse {
     pub config: Config,
     pub path: String,
     pub exists: bool,
+    /// Plain warning when the save succeeded but a side effect
+    /// did not (Phase 9: start-at-sign-in registration). `None`
+    /// is the normal case.
+    pub warning: Option<String>,
 }
 
 // -------------------------------------------------------------- commands
@@ -153,6 +215,7 @@ pub fn run_scan(
         .first()
         .cloned()
         .unwrap_or_else(|| ctx.home.clone());
+    let cleanup_config = config.clone();
 
     check_cancel("loading-config")?;
     progress("discovering");
@@ -163,6 +226,7 @@ pub fn run_scan(
         config,
         include_docker: request.include_docker,
         docker_top_n: 50,
+        process_snapshot: None,
     });
 
     check_cancel("discovering")?;
@@ -198,12 +262,31 @@ pub fn run_scan(
         }
     }
 
+    let cleanup = CleanupInfo {
+        retention_days: cleanup_config.quarantine_retention_days,
+        reclaim_enabled: cleanup_config.reclaim_allowed(),
+        allow_check_first_quarantine: cleanup_config.allow_check_first_quarantine,
+        check_first_offered_ids: discovery
+            .items
+            .iter()
+            .filter(|item| check_first_offered(item, &cleanup_config))
+            .map(|item| item.id.clone())
+            .collect(),
+    };
+    let disk = disk_space(&disk_root);
+    let budget_evaluation = evaluate_budgets(
+        &cleanup_config,
+        plan.totals.est_bytes,
+        core_disk_space(&disk_root),
+    );
     progress("done");
     Ok(ScanResponse {
         over_budget: tidyard_core::over_budget(plan.totals.est_bytes, budget),
+        budget: budget_evaluation,
+        cleanup,
         discovery,
         plan,
-        disk: disk_space(&disk_root),
+        disk,
         report,
         history_warning,
         budget_bytes: budget,
@@ -228,40 +311,141 @@ pub fn get_config(ctx: &AppContext) -> Result<ConfigResponse, String> {
             exists: path.exists(),
             path: path.display().to_string(),
             config,
+            warning: None,
         }),
         Err(tidyard_core::ConfigError::NotFound(path)) => Ok(ConfigResponse {
             exists: false,
             path: path.display().to_string(),
             config: Config::default(),
+            warning: None,
         }),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Validate then atomically write the config TOML (tmp file + rename in
-/// the same directory). Invalid values are rejected before any write.
+/// Validate then atomically write the config TOML (core
+/// `write_config`). Invalid values are rejected before any write.
+///
+/// Phase 9: the autostart registration is applied to match
+/// `start_at_login` whenever it does not already — the toggle
+/// changed, a previous apply failed (so config and registration
+/// disagree and this save is the retry the warning promised), the
+/// registration points at a different program, or its state
+/// could not be told. The config is written first (it is the
+/// recorded intent); a registration failure comes back as
+/// `warning`, plainly, with the CLI remedy — never silently,
+/// and the save itself is not rolled back.
 pub fn save_config(ctx: &AppContext, config: &Config) -> Result<ConfigResponse, String> {
     let path = match &ctx.config_path {
         Some(p) => p.clone(),
         None => config_path().map_err(|e| e.to_string())?,
     };
-    let text = config_to_toml(config).map_err(|e| e.to_string())?;
-    // Round-trip through the same validation the loader uses.
-    let validated = parse_config(&text, &path).map_err(|e| e.to_string())?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    let previous_start_at_login = match load_config(Some(&path)) {
+        Ok((previous, _)) => previous.start_at_login,
+        Err(tidyard_core::ConfigError::NotFound(_)) => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    let validated = write_config(&path, config).map_err(|e| e.to_string())?;
+    let mut warning = None;
+    if validated.start_at_login != previous_start_at_login
+        || autostart_mismatch(ctx, validated.start_at_login)
+    {
+        if let Err(e) = apply_start_at_login(ctx, validated.start_at_login) {
+            warning = Some(format!(
+                "Settings were saved, but Tidyard could not {} start-at-sign-in: {e}. \
+                 You can retry here, or run `tidyard autostart {} --yes`.",
+                if validated.start_at_login {
+                    "turn on"
+                } else {
+                    "turn off"
+                },
+                if validated.start_at_login {
+                    "on"
+                } else {
+                    "off"
+                },
+            ));
         }
     }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, &text).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
     Ok(ConfigResponse {
         exists: true,
         path: path.display().to_string(),
         config: validated,
+        warning,
+    })
+}
+
+/// Register/unregister start-at-sign-in for the running app
+/// executable (or the injected fixture path in tests).
+fn apply_start_at_login(ctx: &AppContext, enabled: bool) -> Result<(), String> {
+    let exe = autostart_exe(ctx)?;
+    let plan = build_autostart_plan(enabled, ctx.os, &ctx.home, &exe)?;
+    let runner = RealCommandRunner::with_timeout(std::time::Duration::from_secs(15));
+    let outcome = apply_autostart_plan(&plan, &runner);
+    match outcome.error {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+/// Does the actual registration disagree with `configured`?
+/// Unknown counts as disagreement (applying is idempotent and
+/// either fixes it or surfaces the real error as the warning);
+/// a registration for a different program path counts too.
+fn autostart_mismatch(ctx: &AppContext, configured: bool) -> bool {
+    let runner = RealCommandRunner::with_timeout(std::time::Duration::from_secs(15));
+    let status = core_autostart_status(ctx.os, &ctx.home, &runner);
+    if status.registered != Some(configured) {
+        return true;
+    }
+    if configured {
+        if let (Some(registered), Some(expected)) =
+            (&status.registered_program, autostart_exe(ctx).ok())
+        {
+            return registered != &expected.display().to_string();
+        }
+    }
+    false
+}
+
+fn autostart_exe(ctx: &AppContext) -> Result<PathBuf, String> {
+    match &ctx.autostart_exe {
+        Some(exe) => Ok(exe.clone()),
+        None => std::env::current_exe()
+            .map_err(|e| format!("could not find the Tidyard program path: {e}")),
+    }
+}
+
+/// What is actually registered for start-at-sign-in, plus what
+/// config says — Settings shows both so a mismatch is visible.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutostartInfo {
+    pub configured: bool,
+    pub status: AutostartStatus,
+    pub plain_summary: String,
+}
+
+pub fn get_autostart_info(ctx: &AppContext) -> Result<AutostartInfo, String> {
+    let (config, _path) = ctx.load_config()?;
+    let runner = RealCommandRunner::with_timeout(std::time::Duration::from_secs(15));
+    let status = core_autostart_status(ctx.os, &ctx.home, &runner);
+    let plain_summary = match (config.start_at_login, status.registered) {
+        (true, Some(true)) => status.plain_summary.clone(),
+        (false, Some(false)) => status.plain_summary.clone(),
+        (true, Some(false)) => "Settings say Tidyard should start when you sign in, but it is \
+             not registered. Save settings again, or run \
+             `tidyard autostart on --yes`."
+            .to_string(),
+        (false, Some(true)) => "Tidyard is registered to start when you sign in, but Settings \
+             say it should not. Save settings again, or run \
+             `tidyard autostart off --yes`."
+            .to_string(),
+        (_, None) => status.plain_summary.clone(),
+    };
+    Ok(AutostartInfo {
+        configured: config.start_at_login,
+        status,
+        plain_summary,
     })
 }
 
@@ -269,57 +453,174 @@ pub fn run_doctor(ctx: &AppContext) -> DoctorReport {
     doctor(ctx.config_path.as_deref())
 }
 
+// ------------------------------------------- vhdx guided compaction (P8)
+
+/// Read-only Docker/Linux disk-file report for the Settings card.
+/// Tidyard never compacts these files and never elevates.
+pub fn get_vhdx_report(ctx: &AppContext) -> VhdxReport {
+    vhdx_report(&ctx.vhdx_roots)
+}
+
+/// Prepare the compaction script file. The button click is the
+/// `--yes`; `admin_understood` is the explicit tick;
+/// `expected_files` is the exact set the card showed when the
+/// user ticked. Core refuses (audit-logged) unless both
+/// confirmations are present, the kill switch is off, and the
+/// detected set still matches `expected_files` exactly (review
+/// M3). The script is written, never run.
+pub fn prepare_vhdx_compact(
+    ctx: &AppContext,
+    admin_understood: bool,
+    expected_files: Vec<String>,
+) -> Result<PreparedVhdxScript, String> {
+    let (config, _path) = ctx.load_config()?;
+    let data_dir = ctx
+        .history_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    prepare_vhdx_script(&PrepareVhdxOptions {
+        roots: ctx.vhdx_roots.clone(),
+        only: None,
+        script_out: None,
+        yes: true,
+        admin_understood,
+        expected_files: Some(expected_files),
+        reclaim_allowed: config.reclaim_allowed(),
+        now_unix: now_unix(),
+        data_dir,
+        history_path: ctx.history_path.clone(),
+    })
+}
+
+// ------------------------------------- tray + update check (Phase 9)
+
+/// Tray status from the last recorded check (Phase 9, D8).
+///
+/// Strictly read-only and never a scan: latest history scan (the
+/// DB is not created if none exists yet), current free space, the
+/// cleaned-items count mirrored in the history DB, and the
+/// scheduled-check registration. It does not open the executor —
+/// no store lock, no startup recovery — so refreshing the tray
+/// can never disturb a clean in progress.
+pub fn get_tray_status(ctx: &AppContext) -> TrayStatus {
+    let config = ctx.load_config().map(|(c, _)| c).unwrap_or_default();
+    let disk_root = config
+        .roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| ctx.home.clone());
+    let mut facts = TrayFacts {
+        free_bytes: core_disk_space(&disk_root).map(|d| d.available_bytes),
+        cadence: config.scheduled_check_cadence,
+        weekday: config.scheduled_check_weekday.clone(),
+        time: config.scheduled_check_time.clone(),
+        now_unix: now_unix(),
+        ..TrayFacts::default()
+    };
+    let history_path = match &ctx.history_path {
+        Some(p) => Some(p.clone()),
+        None => history_db_path().ok(),
+    };
+    if let Some(path) = history_path.filter(|p| p.exists()) {
+        // Strictly read-only SQLite open: no creation, no WAL
+        // switch, no migration — refreshing the tray writes
+        // nothing. Metadata only; items are not loaded.
+        if let Ok(store) = HistoryStore::open_read_only(&path) {
+            if let Ok(latest) = store.list_scans(1) {
+                if let Some(latest) = latest.into_iter().next() {
+                    facts.last_check_finished_unix = Some(latest.finished_at_unix);
+                    facts.last_reclaimable_bytes = Some(latest.totals.reclaimable_bytes);
+                }
+            }
+            if let Ok(count) = store.count_active_quarantine_rows() {
+                facts.cleaned_items = Some(count);
+            }
+        }
+    }
+    facts.schedule = Some(match &ctx.schedule_status_override {
+        Some(status) => status.clone(),
+        None => {
+            let manager = ScheduleManager::new(
+                ctx.home.clone(),
+                Box::new(RealCommandRunner::with_timeout(
+                    std::time::Duration::from_secs(10),
+                )),
+            );
+            let primary = manager.status(ScheduleBackend::for_os(ctx.os));
+            // Linux has two backends; unless the systemd timer is
+            // registered *and active*, the user may be running
+            // the check from cron instead — an active cron wins
+            // over an inactive/unknown systemd timer.
+            if ctx.os == OsKind::Linux
+                && !(primary.registered == Some(true) && primary.active == Some(true))
+            {
+                let cron = manager.status(ScheduleBackend::LinuxCron);
+                if cron.registered == Some(true) && cron.active == Some(true) {
+                    cron
+                } else {
+                    primary
+                }
+            } else {
+                primary
+            }
+        }
+    });
+    build_tray_status(&facts)
+}
+
+/// One explicit update check (Phase 9, D8): asks GitHub Releases
+/// for the latest published version and answers plainly. Called
+/// only from the Settings button — never at startup, never on a
+/// timer. Nothing is downloaded or installed.
+pub fn check_for_updates(ctx: &AppContext) -> UpdateCheck {
+    check_for_updates_with(ctx, &CurlTransport::default())
+}
+
+pub(crate) fn check_for_updates_with(
+    ctx: &AppContext,
+    transport: &dyn UpdateTransport,
+) -> UpdateCheck {
+    let url = ctx.update_api_url.as_deref().unwrap_or(RELEASES_API_URL);
+    tidyard_core::check_for_updates(transport, url, CURRENT_VERSION)
+}
+
 // ------------------------------------------------------------ disk space
 
-/// Free/total bytes for the filesystem containing `path`.
-/// Unix: `statvfs`. Windows: `GetDiskFreeSpaceExW` via tidyard-core's
-/// hand-rolled FFI (Phase 7 prep — cross-compiled only, runtime
-/// validation pending). Other OSes: `None`, dashboard hides the
-/// free-space header rather than guessing.
+/// Free/total bytes for the filesystem containing `path`
+/// (core `disk_space`: statvfs on Unix, GetDiskFreeSpaceExW on
+/// Windows; `None` = unknown, dashboard hides the header).
 pub fn disk_space(path: &Path) -> Option<DiskSpace> {
-    disk_space_impl(path)
-}
-
-#[cfg(unix)]
-fn disk_space_impl(path: &Path) -> Option<DiskSpace> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs writes into the provided struct; c_path is a valid
-    // NUL-terminated string for the duration of the call.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    let block = stat.f_frsize as u64;
-    Some(DiskSpace {
-        path: path.display().to_string(),
-        total_bytes: stat.f_blocks as u64 * block,
-        free_bytes: stat.f_bfree as u64 * block,
-        available_bytes: stat.f_bavail as u64 * block,
+    core_disk_space(path).map(|disk| DiskSpace {
+        path: disk.path,
+        total_bytes: disk.total_bytes,
+        free_bytes: disk.free_bytes,
+        available_bytes: disk.available_bytes,
     })
-}
-
-#[cfg(windows)]
-fn disk_space_impl(path: &Path) -> Option<DiskSpace> {
-    let (total, free, available) = tidyard_core::winapi::disk_space(path)?;
-    Some(DiskSpace {
-        path: path.display().to_string(),
-        total_bytes: total,
-        free_bytes: free,
-        available_bytes: available,
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn disk_space_impl(_path: &Path) -> Option<DiskSpace> {
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ctx(home: &Path) -> AppContext {
+        AppContext {
+            home: home.to_path_buf(),
+            os: OsKind::Linux,
+            config_path: Some(home.join("config.toml")),
+            history_path: Some(home.join("history.db")),
+            docker_endpoint: None,
+            vhdx_roots: Vec::new(),
+            update_api_url: None,
+            autostart_exe: Some(PathBuf::from("/opt/tidyard/tidyard-app")),
+            schedule_status_override: Some(ScheduleStatus {
+                backend: ScheduleBackend::LinuxSystemd,
+                registered: Some(false),
+                active: Some(false),
+                plain_summary: String::new(),
+                details: Vec::new(),
+            }),
+        }
+    }
 
     #[test]
     fn disk_space_for_tempdir_is_sane() {
@@ -332,17 +633,202 @@ mod tests {
     }
 
     #[test]
+    fn vhdx_prepare_needs_the_admin_tick_and_only_writes_a_script() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let root = home.path().join("docker-data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("docker_data.vhdx"), vec![b'x'; 2_000]).unwrap();
+        let mut ctx = test_ctx(home.path());
+        ctx.vhdx_roots = vec![root];
+        let report = get_vhdx_report(&ctx);
+        assert_eq!(report.files.len(), 1);
+        let expected: Vec<String> = report.files.iter().map(|f| f.path.clone()).collect();
+        // No tick: refused, nothing written.
+        let err = prepare_vhdx_compact(&ctx, false, expected.clone()).unwrap_err();
+        assert!(err.contains("both confirmations"), "{err}");
+        // Set changed since the tick: refused, nothing written.
+        let err =
+            prepare_vhdx_compact(&ctx, true, vec!["/elsewhere/other.vhdx".into()]).unwrap_err();
+        assert!(err.contains("changed since you checked"), "{err}");
+        // Tick for the shown set: script written beside the
+        // history DB (UTF-8 BOM first), never run, hash present.
+        let prepared = prepare_vhdx_compact(&ctx, true, expected).unwrap();
+        let bytes = std::fs::read(&prepared.script_path).unwrap();
+        assert_eq!(&bytes[..3], b"\xef\xbb\xbf");
+        let script = String::from_utf8(bytes).unwrap();
+        assert!(script.contains("Optimize-VHD"));
+        assert!(prepared.plain_summary.contains("did not run it"));
+        assert_eq!(prepared.script_sha256.len(), 64);
+        assert!(
+            prepared.run_command.contains("-File '"),
+            "{}",
+            prepared.run_command
+        );
+    }
+
+    #[test]
     fn cancelled_scan_errors_before_discovery() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.toml"), "").unwrap();
-        let ctx = AppContext {
-            home: home.path().to_path_buf(),
-            os: OsKind::Linux,
-            config_path: Some(home.path().join("config.toml")),
-            history_path: Some(home.path().join("history.db")),
-        };
+        let ctx = test_ctx(home.path());
         let cancelled = AtomicBool::new(true);
         let err = run_scan(&ctx, &ScanRequest::default(), &|_| {}, &cancelled).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn tray_status_reads_last_check_without_creating_history() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let ctx = test_ctx(home.path());
+        // No history yet: honest "not checked", and reading tray
+        // status must not create the DB.
+        let status = get_tray_status(&ctx);
+        assert!(status.summary_line.starts_with("Not checked yet"));
+        assert_eq!(status.schedule_line, "Scheduled check: off");
+        assert_eq!(status.cleaned_items, None);
+        assert!(
+            !home.path().join("history.db").exists(),
+            "tray status created the history DB"
+        );
+        // Record a scan; tray now summarises it.
+        let mut store = HistoryStore::open(&home.path().join("history.db")).unwrap();
+        let snapshot = ScanSnapshot::new(Vec::new(), Vec::new(), 1_000, 2_000);
+        store.record_scan_retaining(&snapshot, None, 100).unwrap();
+        drop(store);
+        let status = get_tray_status(&ctx);
+        assert!(
+            status.summary_line.contains("nothing safe to clean"),
+            "{}",
+            status.summary_line
+        );
+        assert_eq!(status.cleaned_items, Some(0));
+        assert_eq!(status.last_check_finished_unix, Some(2_000));
+        // Read-only really means read-only: no WAL sidecars, and
+        // an empty (unmigrated) DB file is left byte-for-byte
+        // alone instead of being migrated by a tray refresh.
+        assert!(!home.path().join("history.db-wal").exists());
+        assert!(!home.path().join("history.db-shm").exists());
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::write(empty.path().join("config.toml"), "").unwrap();
+        std::fs::write(empty.path().join("history.db"), b"").unwrap();
+        let status = get_tray_status(&test_ctx(empty.path()));
+        assert!(status.summary_line.starts_with("Not checked yet"));
+        assert_eq!(status.cleaned_items, None);
+        assert_eq!(
+            std::fs::metadata(empty.path().join("history.db"))
+                .unwrap()
+                .len(),
+            0,
+            "tray refresh migrated/created the history DB"
+        );
+    }
+
+    struct FakeTransport(tidyard_core::UpdateHttpResponse);
+    impl UpdateTransport for FakeTransport {
+        fn get(&self, _url: &str) -> Result<tidyard_core::UpdateHttpResponse, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn update_check_answers_plainly() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(home.path());
+        let transport = FakeTransport(tidyard_core::UpdateHttpResponse {
+            status: 404,
+            body: "{}".to_string(),
+        });
+        let check = check_for_updates_with(&ctx, &transport);
+        assert_eq!(check.status, "no_releases");
+        assert_eq!(check.current_version, CURRENT_VERSION);
+    }
+
+    #[test]
+    fn save_config_applies_start_at_login_change() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let ctx = test_ctx(home.path());
+        let desktop = home.path().join(".config/autostart/tidyard.desktop");
+        assert!(!desktop.exists());
+        // Unchanged toggle: no registration written.
+        let saved = save_config(&ctx, &Config::default()).unwrap();
+        assert!(saved.warning.is_none());
+        assert!(!desktop.exists());
+        // Turn on: registered, config records it, info agrees.
+        let config = Config {
+            start_at_login: true,
+            ..Config::default()
+        };
+        let saved = save_config(&ctx, &config).unwrap();
+        assert!(saved.warning.is_none(), "{:?}", saved.warning);
+        assert!(desktop.exists());
+        let info = get_autostart_info(&ctx).unwrap();
+        assert!(info.configured);
+        assert_eq!(info.status.registered, Some(true));
+        // Registration deleted behind Tidyard's back: saving the
+        // same settings again is the retry and re-registers.
+        std::fs::remove_file(&desktop).unwrap();
+        let saved = save_config(&ctx, &config).unwrap();
+        assert!(saved.warning.is_none(), "{:?}", saved.warning);
+        assert!(desktop.exists(), "mismatch retry did not re-register");
+        // Registration pointing at another program: same retry
+        // rewrites it to this app.
+        let contents = std::fs::read_to_string(&desktop).unwrap();
+        std::fs::write(
+            &desktop,
+            contents.replace("/opt/tidyard/tidyard-app", "/opt/old/tidyard-app"),
+        )
+        .unwrap();
+        let saved = save_config(&ctx, &config).unwrap();
+        assert!(saved.warning.is_none(), "{:?}", saved.warning);
+        assert!(
+            std::fs::read_to_string(&desktop)
+                .unwrap()
+                .contains("/opt/tidyard/tidyard-app"),
+            "stale program path not corrected on retry"
+        );
+        // Turn off: registration removed.
+        let saved = save_config(&ctx, &Config::default()).unwrap();
+        assert!(saved.warning.is_none());
+        assert!(!desktop.exists());
+        let info = get_autostart_info(&ctx).unwrap();
+        assert_eq!(info.status.registered, Some(false));
+        // Registered behind Tidyard's back while config says off:
+        // saving (unchanged) removes it to match.
+        std::fs::write(
+            &desktop,
+            "[Desktop Entry]\nExec=\"/opt/tidyard/tidyard-app\"\n",
+        )
+        .unwrap();
+        let saved = save_config(&ctx, &Config::default()).unwrap();
+        assert!(saved.warning.is_none(), "{:?}", saved.warning);
+        assert!(!desktop.exists(), "mismatch retry did not unregister");
+    }
+
+    #[test]
+    fn save_config_retry_after_failed_apply() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let ctx = test_ctx(home.path());
+        // Block registration: the autostart directory path is a
+        // regular file, so the apply fails but the save stands.
+        let autostart_dir = home.path().join(".config/autostart");
+        std::fs::create_dir_all(autostart_dir.parent().unwrap()).unwrap();
+        std::fs::write(&autostart_dir, "not a directory").unwrap();
+        let config = Config {
+            start_at_login: true,
+            ..Config::default()
+        };
+        let saved = save_config(&ctx, &config).unwrap();
+        assert!(saved.warning.is_some(), "failed apply must warn");
+        assert!(saved.config.start_at_login, "save is not rolled back");
+        // Unblock and save the identical settings: the retry the
+        // warning promised ("You can retry here") now applies.
+        std::fs::remove_file(&autostart_dir).unwrap();
+        let saved = save_config(&ctx, &config).unwrap();
+        assert!(saved.warning.is_none(), "{:?}", saved.warning);
+        assert!(autostart_dir.join("tidyard.desktop").exists());
     }
 }

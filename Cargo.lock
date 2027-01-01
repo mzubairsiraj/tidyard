@@ -562,9 +562,8 @@ dependencies = [
 
 [[package]]
 name = "tidyard-app-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -573,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "tidyard-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -583,13 +582,15 @@ dependencies = [
 
 [[package]]
 name = "tidyard-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ignore",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+ "tidyard-core",
  "toml",
 ]
 

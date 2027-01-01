@@ -162,6 +162,9 @@ struct Agg {
     files: u64,
     apparent: u64,
     allocated: u64,
+    /// Newest file mtime in the aggregate (Phase 7 per-dir
+    /// recent-activity signal; rolled up with the bytes).
+    newest_file_mtime_unix: Option<i64>,
 }
 
 impl Agg {
@@ -169,6 +172,11 @@ impl Agg {
         self.files += other.files;
         self.apparent += other.apparent;
         self.allocated += other.allocated;
+        if let Some(mtime) = other.newest_file_mtime_unix {
+            if self.newest_file_mtime_unix.is_none_or(|cur| mtime > cur) {
+                self.newest_file_mtime_unix = Some(mtime);
+            }
+        }
     }
 }
 
@@ -264,18 +272,21 @@ impl Visitor {
                 self.local_seen_hardlinks.insert(key);
             }
         }
-        // Newest file mtime: agent-activity evidence (Phase C). The
-        // metadata is already fetched; this is free on both OSes.
-        if let Ok(mtime) = md.modified() {
-            if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                let secs = dur.as_secs() as i64;
-                if self
-                    .totals
-                    .newest_file_mtime_unix
-                    .is_none_or(|cur| secs > cur)
-                {
-                    self.totals.newest_file_mtime_unix = Some(secs);
-                }
+        // Newest file mtime: agent-activity signal (Phase C
+        // evidence; Phase 7 D7). The metadata is already
+        // fetched; this is free on both OSes.
+        let file_mtime_unix = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        if let Some(secs) = file_mtime_unix {
+            if self
+                .totals
+                .newest_file_mtime_unix
+                .is_none_or(|cur| secs > cur)
+            {
+                self.totals.newest_file_mtime_unix = Some(secs);
             }
         }
 
@@ -288,6 +299,11 @@ impl Visitor {
         c.files += 1;
         c.apparent += apparent;
         c.allocated += allocated;
+        if let Some(secs) = file_mtime_unix {
+            if c.newest_file_mtime_unix.is_none_or(|cur| secs > cur) {
+                c.newest_file_mtime_unix = Some(secs);
+            }
+        }
 
         if let Some(parent) = path.parent() {
             if self.cur_parent.as_deref() != Some(parent) {
@@ -297,6 +313,15 @@ impl Visitor {
             self.cur_parent_agg.files += 1;
             self.cur_parent_agg.apparent += apparent;
             self.cur_parent_agg.allocated += allocated;
+            if let Some(secs) = file_mtime_unix {
+                if self
+                    .cur_parent_agg
+                    .newest_file_mtime_unix
+                    .is_none_or(|cur| secs > cur)
+                {
+                    self.cur_parent_agg.newest_file_mtime_unix = Some(secs);
+                }
+            }
         }
 
         if !self.include_top_files {
@@ -468,6 +493,7 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
             files: agg.files,
             apparent_bytes: agg.apparent,
             allocated_bytes: agg.allocated,
+            newest_file_mtime_unix: agg.newest_file_mtime_unix,
         })
         .collect();
     top_dirs.sort_by_key(|d| std::cmp::Reverse(d.allocated_bytes));
@@ -488,6 +514,7 @@ pub fn scan(root: &Path, options: &ScanOptions) -> Result<ScanReport, ScanError>
             files: agg.files,
             apparent_bytes: agg.apparent,
             allocated_bytes: agg.allocated,
+            newest_file_mtime_unix: agg.newest_file_mtime_unix,
         })
         .collect();
     categories.sort_by_key(|c| std::cmp::Reverse(c.allocated_bytes));

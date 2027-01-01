@@ -120,3 +120,41 @@ fn newest_file_mtime_is_reported() {
     let report = scan(empty.path(), &ScanOptions::default()).unwrap();
     assert_eq!(report.totals.newest_file_mtime_unix, None);
 }
+
+#[cfg(unix)]
+#[test]
+fn category_newest_mtime_is_per_category_not_root_total() {
+    // L3: a fresh file in one category must not make another
+    // category look recently active.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("node_modules/dep/index.js"), 100);
+    write(&root.join("target/debug/app"), 100);
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 90 * 86_400;
+    let out = std::process::Command::new("touch")
+        .args(["-d", &format!("@{epoch}")])
+        .arg(root.join("target/debug/app"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report = scan(root, &ScanOptions::default()).unwrap();
+    let cat = |c: Category| {
+        report
+            .categories
+            .iter()
+            .find(|t| t.category == c)
+            .unwrap()
+            .newest_file_mtime_unix
+            .unwrap()
+    };
+    assert!(
+        cat(Category::NodeModules) > epoch + 86_400,
+        "fresh category"
+    );
+    assert_eq!(cat(Category::RustTarget), epoch, "old category stays old");
+    assert!(report.totals.newest_file_mtime_unix.unwrap() > epoch);
+}

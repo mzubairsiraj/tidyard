@@ -38,6 +38,11 @@ fn context(home: &Path, config_path: &Path) -> AppContext {
         os: OsKind::Linux,
         config_path: Some(config_path.to_path_buf()),
         history_path: Some(home.join("history.db")),
+        docker_endpoint: None,
+        vhdx_roots: Vec::new(),
+        update_api_url: None,
+        autostart_exe: None,
+        schedule_status_override: None,
     }
 }
 
@@ -59,6 +64,7 @@ fn gui_scan_matches_cli_flow_on_fixture_yard() {
         config: config.clone(),
         include_docker: false,
         docker_top_n: 50,
+        process_snapshot: None,
     });
     let cli_plan = build_plan(&cli_discovery.items, 1_700_000_000);
 

@@ -14,5 +14,15 @@ serde = { workspace = true }
 serde_json = "1"        # MIT OR Apache-2.0 — Engine API JSON
 toml = "0.8"            # MIT OR Apache-2.0 — config file
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"            # MIT OR Apache-2.0 — statvfs free-space (already transitive)
+
+[features]
+# Test seams (injected clock/process snapshot, fault injection).
+# Enabled only by this crate's own dev-dependency below, i.e. only
+# when building tests; lib.rs refuses it in release builds.
+test-seams = []
+
 [dev-dependencies]
 tempfile = "3"          # MIT OR Apache-2.0
+tidyard-core = { path = ".", features = ["test-seams"] }
