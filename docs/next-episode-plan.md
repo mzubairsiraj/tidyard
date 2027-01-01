@@ -60,4 +60,16 @@ volumes), worktree removal via git (never --force), budgets,
 scheduling, guided vhdx compaction. Each destructive feature gets
 its own proof spike and explicit approval before execution.
 
+**Update 2027-01-01:** UI round 3 (plain-language simplification for
+non-technical AI-agent users) accepted by Muhammad. Phase A validation
+and Phase D publish deferred to later at his direction — deferred, not
+cancelled; both remain release gates. The full v0.2 implementation
+plan now lives in **`docs/v0.2-plan.md`** (10 phases: quarantine
+engine → filesystem reclaim → Docker reclaim → worktree removal →
+plain-language approval UX → budgets/scheduling/alerts → agent-active
+signals → guided vhdx compaction → tray/auto-update decision →
+hardening/release), with safety non-negotiables, per-phase gates, and
+the decision list for Muhammad (§10 there). Phase E execution follows
+that plan once approved.
+
 Order: A → B → C → D → E. B and C can interleave; D waits for A+B+C.
