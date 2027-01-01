@@ -4,14 +4,31 @@ All notable changes to Tidyard. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions start at the
 first public release (v0.1.0, Phase 8).
 
-## 0.1.0 — Unreleased (pending Windows validation)
+## 0.1.0 — Unreleased (pending Phase A + publish go)
 
-Release candidate prepared 2026-12-26 (Phase 8, local edition).
-Not tagged or published: Windows validation
-(`docs/windows-validation.md`) and the maintainer's explicit go come
-first — see `docs/release-checklist.md`.
+Release candidate prepared 2026-12-26 (Phase 8, local edition);
+Windows core validation passed on the maintainer's machine
+2026-12-29; plain-language UI round 3 accepted 2027-01-01.
+Not tagged or published: Phase A (native window + installer check +
+scan re-measure on Windows) and the maintainer's explicit go come
+first — see `docs/release-checklist.md` and draft notes in
+`docs/release-notes-v0.1.0.md`.
 
 ### Added
+- UI round 3 (accepted 2027-01-01): plain-language redesign for
+  non-technical AI-agent users — "Safe to clean / Check first /
+  In use — keep", one big answer on the home screen, plain names and
+  reasons, technical details behind a toggle (default off), GB in
+  simple view. Rounds 1-2 (generic dashboard, plot map) were
+  reviewed and rejected; see `docs/ui-redesign.md`.
+- Phase C findings fixes: Windows scan performance (allocated size
+  by arithmetic for ordinary files, fewer per-file opens/allocs),
+  Docker build-cache reclaimable aligned with `docker system df`
+  (shared records excluded, labelled Check first), agent-activity
+  evidence on worktrees (evidence only, verdicts unchanged).
+- Windows validation (2026-12-29): steps 1-7 passed on a real
+  Windows machine — 68 tests, doctor, Docker Desktop pipe/context,
+  allocated/hardlink math exact, real projects + worktrees + plan.
 - Phase 8 (local edition): `scripts/ci-local.sh` / `.ps1` full local
   gate, cargo-deny license gate executed, manual-only GitHub Actions
   workflow (minutes exhausted), release checklist, CONTRIBUTING,
